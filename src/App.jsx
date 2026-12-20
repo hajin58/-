@@ -2,12 +2,19 @@ import React, { useState, useEffect, useCallback, useMemo, useRef } from 'react'
 import {
   Building2, RefreshCw, Lock, ChevronRight, AlertTriangle, BarChart3, Home,
   Palette, Check, Delete, ArrowUpRight, ArrowDownRight, Minus, List, Sparkles,
-  TrendingUp, Activity, Calendar, Clock, Crown, Layers, ShieldCheck, Flame, Eye, EyeOff,
+  TrendingUp, Activity, Calendar, Clock, Crown, Layers, ShieldCheck, Flame,
 } from 'lucide-react';
 import {
   ResponsiveContainer, BarChart, Bar, Cell, AreaChart, Area, LineChart, Line,
   PieChart, Pie, XAxis, YAxis, CartesianGrid, Tooltip,
 } from 'recharts';
+
+/* ★ 비밀번호 & 허용 IP 직접 관리 (환경변수·쿠키 의존성 완전 제거) */
+const MASTER_PASSWORD = '821125';
+const ALLOWED_IPS = {
+  '115.136.113.62': '사장님 환영합니다.',
+};
+const PW_SESSION_KEY = 'dearspoon_pw_ok_v2';
 
 const WEEKDAYS = ['일', '월', '화', '수', '목', '금', '토'];
 const WEEKDAY_ORDER = [
@@ -127,18 +134,6 @@ const INITIAL_STORES = {
   solsot_yeoksam: makeInitStore('solsot_yeoksam', []),
   solsot_gfc: makeInitStore('solsot_gfc', [0]),
   goteat_seolleung: makeInitStore('goteat_seolleung', []),
-};
-
-const TOKEN_KEY = 'dearspoon_token';
-const readSavedToken = () => {
-  try { return sessionStorage.getItem(TOKEN_KEY) || ''; } catch { return ''; }
-};
-const saveToken = (t) => {
-  try { if (t) sessionStorage.setItem(TOKEN_KEY, t); else sessionStorage.removeItem(TOKEN_KEY); } catch (_) {}
-};
-const buildAuthHeaders = (memToken) => {
-  const t = memToken || readSavedToken();
-  return t ? { 'X-Session-Token': t } : {};
 };
 
 const getKstNow = () => {
@@ -315,8 +310,7 @@ function DayTick({ x, y, payload, data, theme, accent }) {
 export default function App() {
   const [authed, setAuthed] = useState(false);
   const [byIp, setByIp] = useState(false);
-  const [sessionToken, setSessionToken] = useState(() => readSavedToken());
-  const [authMeta, setAuthMeta] = useState({ authMode: 'pin', pinLength: 6 });
+  const [clientIp, setClientIp] = useState('');
   const [welcomeMsg, setWelcomeMsg] = useState('');
   const [checking, setChecking] = useState(true);
 
@@ -334,44 +328,57 @@ export default function App() {
     if (meta) meta.setAttribute('content', theme.meta);
   }, [themeId, theme.meta]);
 
+  // ★ 예전처럼 접속 시마다 실시간 공인 IP 직접 확인 (쿠키 사용 X)
   useEffect(() => {
+    let active = true;
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), 3500);
+
     (async () => {
       try {
-        const res = await fetch('/api/auth', {
-          credentials: 'include',
+        const res = await fetch('https://api.ipify.org?format=json', {
           cache: 'no-store',
-          headers: buildAuthHeaders(readSavedToken()),
+          signal: controller.signal,
         });
         if (res.ok) {
           const data = await res.json();
-          if (data.authenticated) {
-            setAuthed(true);
-            setByIp(Boolean(data.byIp));
-            if (data.byIp) {
-              saveToken('');
-              setSessionToken('');
+          const ip = String(data?.ip || '').trim();
+          if (active) setClientIp(ip);
+
+          // 1) 허용 IP면 비밀번호 없이 즉시 입장 (세션스토리지 저장 X -> 타 IP 가면 바로 비번창 뜸)
+          if (ip && ALLOWED_IPS[ip]) {
+            if (active) {
+              setWelcomeMsg(ALLOWED_IPS[ip]);
+              setByIp(true);
+              setAuthed(true);
             }
-            if (data.welcomeMessage) setWelcomeMsg(data.welcomeMessage);
-          } else {
-            saveToken('');
-            setSessionToken('');
-            setAuthMeta({ authMode: data.authMode || 'pin', pinLength: Number(data.pinLength || 6) });
+            return;
           }
         }
-      } catch (e) { console.error(e); } finally { setChecking(false); }
+      } catch (_) {
+        // IP 조회 실패 시 안전하게 비밀번호 입력 화면으로 이동
+      } finally {
+        clearTimeout(timeoutId);
+      }
+
+      // 2) 타 IP: 현재 탭에서 직접 비밀번호(821125)를 쳐서 들어온 경우만 유지
+      let pwOk = false;
+      try { pwOk = sessionStorage.getItem(PW_SESSION_KEY) === '1'; } catch (_) {}
+      if (active) {
+        if (pwOk) {
+          setWelcomeMsg('사장님 환영합니다.');
+          setByIp(false);
+          setAuthed(true);
+        }
+        setChecking(false);
+      }
     })();
+
+    return () => { active = false; clearTimeout(timeoutId); controller.abort(); };
   }, []);
 
-  const handleLogout = async () => {
-    saveToken('');
-    setSessionToken('');
-    try {
-      const res = await fetch('/api/auth', { method: 'DELETE', credentials: 'include', cache: 'no-store' });
-      if (res.ok) {
-        const d = await res.json();
-        setAuthMeta({ authMode: d.authMode || 'pin', pinLength: Number(d.pinLength || 6) });
-      }
-    } catch (_) {}
+  const handleLogout = () => {
+    try { sessionStorage.removeItem(PW_SESSION_KEY); } catch (_) {}
     setAuthed(false);
     setByIp(false);
     setWelcomeMsg('');
@@ -380,20 +387,17 @@ export default function App() {
   return (
     <div className="ds-font">
       <GlobalStyles />
-      {checking ? (
+      {checking && !authed ? (
         <div className={`min-h-[100dvh] flex flex-col items-center justify-center ${theme.page}`}>
           <div className="w-9 h-9 rounded-full border-[3px] border-t-transparent animate-spin" style={{ borderColor: `${theme.acHex}33`, borderTopColor: theme.acHex }} />
-          <p className={`mt-4 text-xs font-bold tracking-[0.2em] ${theme.muted}`}>SECURITY CHECK</p>
+          <p className={`mt-4 text-xs font-bold tracking-[0.2em] ${theme.muted}`}>보안 네트워크 확인 중</p>
         </div>
       ) : !authed ? (
         <LoginScreen
-          theme={theme} themeId={themeId} onTheme={setThemeId} authMeta={authMeta}
-          onSuccess={(m, token) => {
-            if (token) {
-              saveToken(token);
-              setSessionToken(token);
-            }
-            setWelcomeMsg(m || '사장님 환영합니다.');
+          theme={theme} themeId={themeId} onTheme={setThemeId} clientIp={clientIp}
+          onSuccess={() => {
+            try { sessionStorage.setItem(PW_SESSION_KEY, '1'); } catch (_) {}
+            setWelcomeMsg('사장님 환영합니다.');
             setByIp(false);
             setAuthed(true);
           }}
@@ -401,57 +405,48 @@ export default function App() {
       ) : (
         <DashboardShell
           theme={theme} themeId={themeId} onTheme={setThemeId}
-          onLogout={handleLogout} welcomeMsg={welcomeMsg} byIp={byIp} sessionToken={sessionToken}
+          onLogout={handleLogout} welcomeMsg={welcomeMsg} byIp={byIp}
         />
       )}
     </div>
   );
 }
 
-function LoginScreen({ theme, themeId, onTheme, authMeta, onSuccess }) {
-  const isPin = authMeta?.authMode !== 'password';
-  const pinLen = Math.max(4, Math.min(8, Number(authMeta?.pinLength || 6)));
+function LoginScreen({ theme, themeId, onTheme, clientIp, onSuccess }) {
+  const pinLen = MASTER_PASSWORD.length;
   const [pin, setPin] = useState('');
-  const [pwd, setPwd] = useState('');
-  const [show, setShow] = useState(false);
   const [err, setErr] = useState('');
   const [shake, setShake] = useState(0);
-  const [busy, setBusy] = useState(false);
 
-  const submit = useCallback(async (code) => {
-    if (busy || !code) return;
-    setBusy(true); setErr('');
-    try {
-      const res = await fetch('/api/auth', {
-        method: 'POST', headers: { 'Content-Type': 'application/json' },
-        credentials: 'include', body: JSON.stringify({ password: code }),
-      });
-      const data = await res.json();
-      if (res.ok && data.authenticated) onSuccess(data.welcomeMessage, data.token);
-      else { setErr(data.error || '비밀번호가 올바르지 않습니다'); setShake((k) => k + 1); setPin(''); setPwd(''); }
-    } catch { setErr('서버에 연결할 수 없습니다'); setShake((k) => k + 1); setPin(''); }
-    finally { setBusy(false); }
-  }, [busy, onSuccess]);
+  const checkPin = useCallback((code) => {
+    if (code === MASTER_PASSWORD) {
+      setErr('');
+      onSuccess();
+    } else {
+      setErr('비밀번호가 올바르지 않습니다. 다시 입력해 주세요.');
+      setShake((k) => k + 1);
+      setPin('');
+    }
+  }, [onSuccess]);
 
   const onDigit = useCallback((d) => {
-    if (!isPin || busy || pin.length >= pinLen) return;
+    if (pin.length >= pinLen) return;
     setErr('');
     const next = pin + d;
     setPin(next);
-    if (next.length === pinLen) submit(next);
-  }, [isPin, busy, pin, pinLen, submit]);
+    if (next.length === pinLen) checkPin(next);
+  }, [pin, pinLen, checkPin]);
 
-  const onBack = useCallback(() => { if (!busy) setPin((p) => p.slice(0, -1)); }, [busy]);
+  const onBack = useCallback(() => setPin((p) => p.slice(0, -1)), []);
 
   useEffect(() => {
-    if (!isPin) return;
     const onKey = (e) => {
       if (e.key >= '0' && e.key <= '9') onDigit(e.key);
       else if (e.key === 'Backspace') onBack();
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [isPin, onDigit, onBack]);
+  }, [onDigit, onBack]);
 
   return (
     <div className={`min-h-[100dvh] relative overflow-hidden transition-colors duration-300 ${theme.page}`}>
@@ -485,7 +480,7 @@ function LoginScreen({ theme, themeId, onTheme, authMeta, onSuccess }) {
               <span className="bg-gradient-to-r from-amber-300 via-orange-400 to-rose-400 bg-clip-text text-transparent">가장 선명한 화면</span>으로.
             </h1>
             <p className="text-sm text-white/60 mt-4 leading-relaxed max-w-sm">
-              허용된 IP에서는 비밀번호 없이 바로 접속되며, 외부 환경에서는 관리자 비밀번호 인증으로 안전하게 보호됩니다.
+              허용된 IP에서는 비밀번호 없이 바로 입장하며, 외부 네트워크에서는 비밀번호 입력으로 안전하게 보호됩니다.
             </p>
           </div>
           <div className="relative z-10 flex flex-wrap gap-2">
@@ -505,64 +500,41 @@ function LoginScreen({ theme, themeId, onTheme, authMeta, onSuccess }) {
                 <Building2 className="w-6 h-6" />
               </div>
               <h2 className="text-[22px] font-black tracking-tight">디어스푼 통합 관제</h2>
-              <p className={`text-[13px] mt-1 ${theme.muted}`}>
-                {isPin ? `관리자 비밀번호 ${pinLen}자리를 입력해 주세요` : '관리자 비밀번호를 입력해 주세요'}
-              </p>
+              <p className={`text-[13px] mt-1 ${theme.muted}`}>관리자 비밀번호 {pinLen}자리를 입력해 주세요</p>
 
-              {isPin ? (
-                <div key={shake} className={`flex items-center gap-3.5 mt-7 mb-2 ${shake ? 'ds-shake' : ''}`}>
-                  {Array.from({ length: pinLen }).map((_, i) => (
-                    <div
-                      key={i}
-                      className={`w-3.5 h-3.5 rounded-full transition-all duration-150 ${
-                        i < pin.length
-                          ? 'bg-gradient-to-tr from-amber-400 to-orange-500 scale-125 shadow-[0_0_12px_rgba(245,158,11,0.6)]'
-                          : theme.isDark ? 'bg-white/[0.14]' : 'bg-slate-200'
-                      }`}
-                    />
-                  ))}
-                </div>
-              ) : (
-                <form key={shake} onSubmit={(e) => { e.preventDefault(); submit(pwd); }} className={`w-full mt-6 space-y-3 ${shake ? 'ds-shake' : ''}`}>
-                  <div className="relative">
-                    <input
-                      type={show ? 'text' : 'password'} value={pwd} onChange={(e) => setPwd(e.target.value)}
-                      placeholder="비밀번호 입력" autoFocus
-                      className={`w-full h-12 rounded-2xl pl-4 pr-11 text-sm font-semibold border outline-none ${
-                        theme.isDark ? 'bg-white/[0.05] border-white/[0.12] text-white focus:border-amber-400' : 'bg-slate-50 border-slate-200 text-slate-900 focus:border-blue-500'
-                      }`}
-                    />
-                    <button type="button" onClick={() => setShow((v) => !v)} className={`absolute right-3 top-1/2 -translate-y-1/2 ${theme.muted}`}>
-                      {show ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
-                    </button>
-                  </div>
-                  <button type="submit" disabled={busy || !pwd} className="w-full h-12 rounded-2xl bg-gradient-to-r from-amber-500 to-orange-500 text-white text-sm font-extrabold shadow-lg active:scale-[0.98] disabled:opacity-50">
-                    {busy ? '확인 중...' : '접속하기'}
-                  </button>
-                </form>
-              )}
-
+              <div key={shake} className={`flex items-center gap-3.5 mt-7 mb-2 ${shake ? 'ds-shake' : ''}`}>
+                {Array.from({ length: pinLen }).map((_, i) => (
+                  <div
+                    key={i}
+                    className={`w-3.5 h-3.5 rounded-full transition-all duration-150 ${
+                      i < pin.length
+                        ? 'bg-gradient-to-tr from-amber-400 to-orange-500 scale-125 shadow-[0_0_12px_rgba(245,158,11,0.6)]'
+                        : theme.isDark ? 'bg-white/[0.14]' : 'bg-slate-200'
+                    }`}
+                  />
+                ))}
+              </div>
               <div className="h-6 flex items-center justify-center mt-1">
                 {err && <p className="text-xs font-bold text-rose-400">{err}</p>}
-                {busy && isPin && <p className="text-xs font-bold text-amber-400">보안 인증 확인 중...</p>}
               </div>
             </div>
 
-            {isPin && (
-              <div className="grid grid-cols-3 gap-2.5 mt-3 select-none">
-                {['1', '2', '3', '4', '5', '6', '7', '8', '9'].map((n) => (
-                  <button key={n} type="button" onClick={() => onDigit(n)} className={`h-14 rounded-2xl text-[22px] font-bold tabular-nums transition active:scale-95 ${theme.sub} ${theme.subHov}`}>{n}</button>
-                ))}
-                <button type="button" onClick={() => setPin('')} className={`h-14 rounded-2xl text-[13px] font-semibold transition active:scale-95 ${theme.muted} ${theme.subHov}`}>초기화</button>
-                <button type="button" onClick={() => onDigit('0')} className={`h-14 rounded-2xl text-[22px] font-bold tabular-nums transition active:scale-95 ${theme.sub} ${theme.subHov}`}>0</button>
-                <button type="button" onClick={onBack} aria-label="지우기" className={`h-14 rounded-2xl flex items-center justify-center transition active:scale-95 ${theme.muted} ${theme.subHov}`}>
-                  <Delete className="w-5 h-5" />
-                </button>
-              </div>
-            )}
+            <div className="grid grid-cols-3 gap-2.5 mt-3 select-none">
+              {['1', '2', '3', '4', '5', '6', '7', '8', '9'].map((n) => (
+                <button key={n} type="button" onClick={() => onDigit(n)} className={`h-14 rounded-2xl text-[22px] font-bold tabular-nums transition active:scale-95 ${theme.sub} ${theme.subHov}`}>{n}</button>
+              ))}
+              <button type="button" onClick={() => setPin('')} className={`h-14 rounded-2xl text-[13px] font-semibold transition active:scale-95 ${theme.muted} ${theme.subHov}`}>초기화</button>
+              <button type="button" onClick={() => onDigit('0')} className={`h-14 rounded-2xl text-[22px] font-bold tabular-nums transition active:scale-95 ${theme.sub} ${theme.subHov}`}>0</button>
+              <button type="button" onClick={onBack} aria-label="지우기" className={`h-14 rounded-2xl flex items-center justify-center transition active:scale-95 ${theme.muted} ${theme.subHov}`}>
+                <Delete className="w-5 h-5" />
+              </button>
+            </div>
 
-            <div className={`mt-6 pt-4 border-t flex items-center justify-center gap-1.5 text-[11px] font-semibold ${theme.div} ${theme.muted}`}>
-              <ShieldCheck className="w-3.5 h-3.5 text-emerald-500" /> 허용 IP 외 비밀번호 인증 필수
+            <div className={`mt-6 pt-4 border-t text-center text-[11px] font-semibold space-y-1 ${theme.div} ${theme.muted}`}>
+              <p className="flex items-center justify-center gap-1.5">
+                <ShieldCheck className="w-3.5 h-3.5 text-emerald-500" /> 허용 IP 외 비밀번호 입력 필수
+              </p>
+              {clientIp && <p className="tabular-nums opacity-75">현재 접속 IP: {clientIp}</p>}
             </div>
           </div>
         </div>
@@ -754,7 +726,7 @@ function DailySalesCard({ store, monthLabel, loading, theme, defaultExpanded = f
   );
 }
 
-function DashboardShell({ theme, themeId, onTheme, onLogout, welcomeMsg, byIp, sessionToken }) {
+function DashboardShell({ theme, themeId, onTheme, onLogout, welcomeMsg, byIp }) {
   const [tab, setTab] = useState('overview');
   const [selected, setSelected] = useState('all');
   const [shareMode, setShareMode] = useState('today');
@@ -772,9 +744,8 @@ function DashboardShell({ theme, themeId, onTheme, onLogout, welcomeMsg, byIp, s
     try {
       const url = forceRefresh ? '/api/pos-sync?daily=1&refresh=1' : '/api/pos-sync?daily=1';
       const res = await fetch(url, {
-        credentials: 'include',
         cache: 'no-store',
-        headers: buildAuthHeaders(sessionToken),
+        headers: { 'X-App-Key': MASTER_PASSWORD },
       });
       if (res.status === 401) { onLogout(); return; }
       if (res.ok) {
@@ -792,7 +763,7 @@ function DashboardShell({ theme, themeId, onTheme, onLogout, welcomeMsg, byIp, s
       setLoading(false);
       setLastUpdated(fmtClock(getKstNow()));
     }
-  }, [onLogout, sessionToken]);
+  }, [onLogout]);
 
   useEffect(() => { fetchPos(false); }, [fetchPos]);
 
