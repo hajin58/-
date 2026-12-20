@@ -4,10 +4,8 @@ const COOKIE_NAME = "dearspoon_session";
 const WEEKDAYS = ["일", "월", "화", "수", "목", "금", "토"];
 
 const unionSessionCache = new Map();
-const unionPrevWeekCache = new Map();
-const unionDailyCache = new Map(); // uid:YYYY-MM:dayNum -> { pastDays: [...], expiresAt }
 const pncSessionCache = new Map();
-const pncMonthCache = new Map(); // uid:YYYY-MM-DD -> { cumByDay: Map, expiresAt }
+const pncDailyHistoryCache = new Map(); // uid:YYYY-MM:dayNum -> { pastMap: Map(day -> amt), expiresAt }
 
 function verifySessionCookie(req) {
   const secret = process.env.SESSION_SECRET || process.env.ADMIN_PASSWORD || "dearspoon-fallback-secret";
@@ -31,20 +29,35 @@ function getKstDateParts(daysOffset = 0) {
   const kst = new Date(now.getTime() + 9 * 60 * 60 * 1000 + daysOffset * 24 * 60 * 60 * 1000);
   const iso = kst.toISOString().split("T")[0];
   const [year, month, day] = iso.split("-");
+  const yearNum = parseInt(year, 10);
+  const monthNum = parseInt(month, 10);
+  const dayNum = parseInt(day, 10);
+  const weekdayIndex = new Date(Date.UTC(yearNum, monthNum - 1, dayNum)).getUTCDay();
   return {
     dateStr: iso,
     year,
     month,
-    yearNum: parseInt(year, 10),
-    monthNum: parseInt(month, 10),
+    yearNum,
+    monthNum,
     yearMonth: `${year}-${month}`,
-    dayNum: parseInt(day, 10),
+    dayNum,
+    weekdayIndex,
+    weekday: WEEKDAYS[weekdayIndex],
   };
 }
 
 function getWeekdayInfo(yearNum, monthNum, dayNum) {
   const idx = new Date(Date.UTC(yearNum, monthNum - 1, dayNum)).getUTCDay();
   return { weekday: WEEKDAYS[idx], weekdayIndex: idx };
+}
+
+function countScheduledOpenDays(yearNum, monthNum, upToDay, closedWeekdays = []) {
+  let count = 0;
+  for (let d = 1; d <= upToDay; d++) {
+    const { weekdayIndex } = getWeekdayInfo(yearNum, monthNum, d);
+    if (!closedWeekdays.includes(weekdayIndex)) count += 1;
+  }
+  return Math.max(1, count);
 }
 
 function pad2(n) {
@@ -139,6 +152,25 @@ function unwrapJson(text) {
   return raw?.d ?? raw;
 }
 
+function parseDayFromDateStr(raw, targetYearMonth) {
+  const str = String(raw || "").trim();
+  if (!str) return null;
+  const isoMatch = str.match(/(\d{4})-(\d{2})-(\d{2})/);
+  if (isoMatch) {
+    if (`${isoMatch[1]}-${isoMatch[2]}` === targetYearMonth) {
+      return parseInt(isoMatch[3], 10);
+    }
+    return null;
+  }
+  const compactMatch = str.match(/(\d{4})(\d{2})(\d{2})/);
+  if (compactMatch) {
+    if (`${compactMatch[1]}-${compactMatch[2]}` === targetYearMonth) {
+      return parseInt(compactMatch[3], 10);
+    }
+  }
+  return null;
+}
+
 export default async function handler(req, res) {
   res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate, proxy-revalidate");
 
@@ -164,9 +196,13 @@ export default async function handler(req, res) {
   };
 
   /* =========================================================
-     1) 유니온포스 연동 (솔솥 역삼점 / 솔솥 GFC점)
+     1) 유니온포스 연동 (솔솥 역삼점: 무휴 / 솔솥 GFC점: 일요일 휴무)
+        ※ /v2/onday는 오늘/월 누적만 반환하므로 과거 날짜를 억지 중복 조회하지 않음
   ========================================================= */
-  async function fetchUnionPosStore(storeName, userId, password) {
+  async function fetchUnionPosStore(storeName, userId, password, closedWeekdays = []) {
+    const todayParts = getKstDateParts(0);
+    const isScheduledClosedToday = closedWeekdays.includes(todayParts.weekdayIndex);
+
     const emptyResult = {
       connected: false,
       todaySales: 0,
@@ -177,6 +213,9 @@ export default async function handler(req, res) {
       monthDailyAvgSales: 0,
       activeDays: 0,
       prevWeekSales: 0,
+      closedWeekdays,
+      isClosedToday: isScheduledClosedToday,
+      dailySupported: false,
       dailySales: includeDaily ? [] : null,
       debugReason: "",
     };
@@ -195,10 +234,7 @@ export default async function handler(req, res) {
 
     async function loginUnion() {
       const cookieMap = new Map();
-      const initRes = await fetch(`${BASE_URL}/`, {
-        method: "GET",
-        headers: unionHeaders,
-      });
+      const initRes = await fetch(`${BASE_URL}/`, { method: "GET", headers: unionHeaders });
       mergeCookies(cookieMap, extractSetCookies(initRes));
 
       const loginBody = new URLSearchParams({ userId: uid, password: pwd }).toString();
@@ -273,9 +309,6 @@ export default async function handler(req, res) {
         cookieMap = login.cookies;
       }
 
-      const todayParts = getKstDateParts(0);
-      const prevWeekStr = getKstDateParts(-7).dateStr;
-
       let todayRes = await fetchOneday(cookieMap, todayParts.dateStr);
 
       if (!todayRes.ok) {
@@ -300,111 +333,28 @@ export default async function handler(req, res) {
       }
 
       const todayParsed = parseUnionOnedaySales(todayRes.json);
-
-      // 전주 동요일 매출 (15분 캐시)
-      const prevKey = `${uid}:${prevWeekStr}`;
-      const prevCached = unionPrevWeekCache.get(prevKey);
-      let prevWeekSales = 0;
-
-      if (prevCached && prevCached.expiresAt > Date.now()) {
-        prevWeekSales = prevCached.prevWeekSales;
-      } else {
-        const prevRes = await fetchOneday(cookieMap, prevWeekStr);
-        prevWeekSales = prevRes.ok && prevRes.json ? parseUnionOnedaySales(prevRes.json).sales : 0;
-        unionPrevWeekCache.set(prevKey, {
-          prevWeekSales,
-          expiresAt: Date.now() + 15 * 60 * 1000,
-        });
-      }
-
-      // 일별 매출 전체 목록 (daily=1 요청 시 또는 캐시가 이미 있으면 계산)
-      const dailyCacheKey = `${uid}:${todayParts.yearMonth}:${todayParts.dayNum}`;
-      const cachedPast = unionDailyCache.get(dailyCacheKey);
-      let pastDays = cachedPast && cachedPast.expiresAt > Date.now() ? cachedPast.pastDays : null;
-
-      if (includeDaily && !pastDays) {
-        const daysToFetch = [];
-        for (let d = 1; d < todayParts.dayNum; d++) {
-          daysToFetch.push(d);
-        }
-
-        const fetchedPast = [];
-        // 5일씩 배치 요청으로 서버 부하 최소화
-        for (let i = 0; i < daysToFetch.length; i += 5) {
-          const chunk = daysToFetch.slice(i, i + 5);
-          const chunkResults = await Promise.all(
-            chunk.map(async (d) => {
-              const dStr = `${todayParts.yearMonth}-${pad2(d)}`;
-              const r = await fetchOneday(cookieMap, dStr);
-              const sales = r.ok && r.json ? parseUnionOnedaySales(r.json).sales : 0;
-              const { weekday, weekdayIndex } = getWeekdayInfo(
-                todayParts.yearNum,
-                todayParts.monthNum,
-                d
-              );
-              return {
-                date: dStr,
-                day: d,
-                weekday,
-                weekdayIndex,
-                sales,
-                unpaidSales: 0,
-                expectedSales: sales,
-                isToday: false,
-              };
-            })
-          );
-          fetchedPast.push(...chunkResults);
-        }
-
-        pastDays = fetchedPast;
-        unionDailyCache.set(dailyCacheKey, {
-          pastDays,
-          expiresAt: Date.now() + 60 * 60 * 1000, // 과거 날짜는 60분 캐시
-        });
-      }
-
-      let dailySales = null;
-      let activeDays = 0;
-
-      if (pastDays) {
-        const { weekday, weekdayIndex } = getWeekdayInfo(
-          todayParts.yearNum,
-          todayParts.monthNum,
-          todayParts.dayNum
-        );
-        const fullList = [
-          ...pastDays,
-          {
-            date: todayParts.dateStr,
-            day: todayParts.dayNum,
-            weekday,
-            weekdayIndex,
-            sales: todayParsed.sales,
-            unpaidSales: 0,
-            expectedSales: todayParsed.sales,
-            isToday: true,
-          },
-        ];
-        activeDays = fullList.filter((item) => item.sales > 0).length;
-        if (includeDaily) dailySales = fullList;
-      }
-
-      const monthSales = todayParsed.monthSales;
-      const denomDays = activeDays > 0 ? activeDays : Math.max(1, todayParts.dayNum);
-      const monthDailyAvgSales = Math.round(monthSales / denomDays);
+      const scheduledOpenDays = countScheduledOpenDays(
+        todayParts.yearNum,
+        todayParts.monthNum,
+        todayParts.dayNum,
+        closedWeekdays
+      );
+      const monthDailyAvgSales = Math.round(todayParsed.monthSales / scheduledOpenDays);
 
       return {
         connected: true,
         todaySales: todayParsed.sales,
         unpaidSales: 0,
         expectedSales: todayParsed.sales,
-        monthSales,
-        monthExpectedSales: monthSales,
+        monthSales: todayParsed.monthSales,
+        monthExpectedSales: todayParsed.monthSales,
         monthDailyAvgSales,
-        activeDays,
-        prevWeekSales,
-        dailySales,
+        activeDays: scheduledOpenDays,
+        prevWeekSales: 0,
+        closedWeekdays,
+        isClosedToday: isScheduledClosedToday && todayParsed.sales === 0,
+        dailySupported: false,
+        dailySales: includeDaily ? [] : null,
         debugReason: "",
       };
     } catch (err) {
@@ -413,20 +363,25 @@ export default async function handler(req, res) {
   }
 
   /* =========================================================
-     2) PnC Office 신규 API 연동 (갓잇 선릉점 - pncapi.kr)
+     2) PnC Office 신규 API 연동 (갓잇 선릉점: 무휴, 실매출액 lngActAmt 기준)
+        - 오늘 실시간: getRealTimeReport(today, today, DAY_ON: 0)
+        - 과거 일자별(1일~어제): getRealTimeReport(DAY_ON: 1) 우선 -> 날짜별 getRealTimeReport -> MainDashBoard3 폴백
+        - 월 누적 실매출 = 1일~어제 실매출 합 + 오늘 실시간 실매출 (누락 0원)
   ========================================================= */
-  async function fetchPncApiStore(storeName, userId, password) {
+  async function fetchPncApiStore(storeName, userId, password, closedWeekdays = []) {
     const emptyResult = {
       connected: false,
       todaySales: 0,
       unpaidSales: 0,
-      unpaidLinked: false,
       expectedSales: 0,
       monthSales: 0,
       monthExpectedSales: 0,
       monthDailyAvgSales: 0,
       activeDays: 0,
       prevWeekSales: 0,
+      closedWeekdays,
+      isClosedToday: false,
+      dailySupported: true,
       dailySales: includeDaily ? [] : null,
       debugReason: "",
     };
@@ -482,7 +437,7 @@ export default async function handler(req, res) {
       return { ok: true, session };
     }
 
-    async function fetchRealtimeReport(session, todayStr) {
+    async function callRealTimeReport(session, startDate, endDate, dayOn = 0) {
       const authHeaders = { ...pncHeaders, Authorization: `Bearer ${session.token}` };
       const response = await fetch(`${BASE_URL}/pncapi/MISALES/SLS02_030RPT.asmx/getRealTimeReport`, {
         method: "POST",
@@ -490,9 +445,9 @@ export default async function handler(req, res) {
         body: JSON.stringify({
           GROUP_CD: session.groupCd,
           STORE_CD: session.storeCd,
-          START_DATE: todayStr,
-          END_DATE: todayStr,
-          DAY_ON: 0,
+          START_DATE: startDate,
+          END_DATE: endDate,
+          DAY_ON: dayOn,
         }),
       });
       const text = await response.text();
@@ -507,6 +462,102 @@ export default async function handler(req, res) {
       }
     }
 
+    // 1일 ~ 어제까지의 정확한 일별 실매출액(lngActAmt) Map 확보 (60분 캐시)
+    async function loadPastDaysMap(session, todayParts, liveTodaySales, liveUnpaidSales) {
+      const cacheKey = `${uid}:${todayParts.yearMonth}:${todayParts.dayNum}`;
+      const cached = pncDailyHistoryCache.get(cacheKey);
+      if (cached && cached.expiresAt > Date.now()) {
+        return cached.pastMap;
+      }
+
+      const pastMap = new Map();
+      if (todayParts.dayNum <= 1) {
+        pncDailyHistoryCache.set(cacheKey, { pastMap, expiresAt: Date.now() + 60 * 60 * 1000 });
+        return pastMap;
+      }
+
+      const monthStartStr = `${todayParts.yearMonth}-01`;
+      const yesterdayStr = `${todayParts.yearMonth}-${pad2(todayParts.dayNum - 1)}`;
+
+      // 방법 A: getRealTimeReport(1일 ~ 어제, DAY_ON: 1) 일괄 조회
+      const byDayRes = await callRealTimeReport(session, monthStartStr, yesterdayStr, 1);
+      if (byDayRes.ok && Array.isArray(byDayRes.json?.RECEIPT)) {
+        for (const row of byDayRes.json.RECEIPT) {
+          const d = parseDayFromDateStr(row?.dtmDate, todayParts.yearMonth);
+          if (d !== null && d >= 1 && d < todayParts.dayNum) {
+            const amt = Math.round(parseNumber(row?.lngActAmt));
+            pastMap.set(d, (pastMap.get(d) || 0) + amt);
+          }
+        }
+      }
+
+      // 방법 B: DAY_ON: 1에서 날짜 필드가 안 내려온 경우, 어제 1일 단건 조회로 날짜 필터 지원 여부 검증 후 1일~어제 조회
+      if (pastMap.size === 0) {
+        const yRes = await callRealTimeReport(session, yesterdayStr, yesterdayStr, 0);
+        const yRows = yRes.ok && Array.isArray(yRes.json?.RECEIPT) ? yRes.json.RECEIPT : [];
+        const yAct = Math.round(yRows.reduce((s, r) => s + parseNumber(r?.lngActAmt), 0));
+        const yUnpaid = Math.round(yRows.reduce((s, r) => s + parseNumber(r?.lngOrderAmt), 0));
+
+        // 어제 데이터가 오늘과 그대로 복제된 게 아닌 경우에만 날짜별 실매출액 수집
+        const filtersByDate = yRes.ok && (yAct !== liveTodaySales || yUnpaid !== liveUnpaidSales);
+
+        if (filtersByDate) {
+          pastMap.set(todayParts.dayNum - 1, yAct);
+          const remainingDays = [];
+          for (let d = 1; d < todayParts.dayNum - 1; d++) remainingDays.push(d);
+
+          for (let i = 0; i < remainingDays.length; i += 5) {
+            const chunk = remainingDays.slice(i, i + 5);
+            const results = await Promise.all(
+              chunk.map(async (d) => {
+                const dStr = `${todayParts.yearMonth}-${pad2(d)}`;
+                const r = await callRealTimeReport(session, dStr, dStr, 0);
+                const rows = r.ok && Array.isArray(r.json?.RECEIPT) ? r.json.RECEIPT : [];
+                const amt = Math.round(rows.reduce((s, row) => s + parseNumber(row?.lngActAmt), 0));
+                return { d, amt };
+              })
+            );
+            for (const { d, amt } of results) {
+              pastMap.set(d, amt);
+            }
+          }
+        }
+      }
+
+      // 방법 C: 폴백 (MainDashBoard3 누적 역산)
+      if (pastMap.size === 0) {
+        try {
+          const authHeaders = { ...pncHeaders, Authorization: `Bearer ${session.token}` };
+          const monthRes = await fetch(`${BASE_URL}/pncapi/SYSTEM/sysCom.asmx/MainDashBoard3`, {
+            method: "POST",
+            headers: authHeaders,
+            body: JSON.stringify({ GROUP_CD: session.groupCd, STORE_CD: session.storeCd }),
+          });
+          const monthJson = unwrapJson(await monthRes.text());
+          if (String(monthJson?.RESULT_CD) === "00" && Array.isArray(monthJson.List)) {
+            const cumByDay = new Map();
+            for (const row of monthJson.List) {
+              const d = parseInt(row?.dtmDay, 10);
+              if (Number.isFinite(d)) {
+                cumByDay.set(d, Math.round(parseNumber(row?.nowTotAmt)));
+              }
+            }
+            for (let d = 1; d < todayParts.dayNum; d++) {
+              const cur = cumByDay.get(d) ?? 0;
+              const prev = d > 1 ? cumByDay.get(d - 1) ?? 0 : 0;
+              pastMap.set(d, Math.max(0, cur - prev));
+            }
+          }
+        } catch (_) {}
+      }
+
+      pncDailyHistoryCache.set(cacheKey, {
+        pastMap,
+        expiresAt: Date.now() + 60 * 60 * 1000,
+      });
+      return pastMap;
+    }
+
     try {
       let session = pncSessionCache.get(uid);
       if (!session || session.expiresAt <= Date.now()) {
@@ -516,24 +567,24 @@ export default async function handler(req, res) {
       }
 
       const todayParts = getKstDateParts(0);
-      const { dateStr: todayStr, dayNum } = todayParts;
-      let rtRes = await fetchRealtimeReport(session, todayStr);
+      let rtRes = await callRealTimeReport(session, todayParts.dateStr, todayParts.dateStr, 0);
 
       if (!rtRes.ok) {
         pncSessionCache.delete(uid);
         const relogin = await loginPnc();
         if (!relogin.ok) return { ...emptyResult, debugReason: relogin.reason };
         session = relogin.session;
-        rtRes = await fetchRealtimeReport(session, todayStr);
+        rtRes = await callRealTimeReport(session, todayParts.dateStr, todayParts.dateStr, 0);
       }
 
       if (!rtRes.ok || !rtRes.json) {
         return { ...emptyResult, debugReason: `PnC 실시간 매출 조회 오류 (HTTP ${rtRes.status})` };
       }
 
+      // 오늘 실매출액(lngActAmt), 미결제(lngOrderAmt), 예상 실매출액(lngExpAmt)
       const receiptList = Array.isArray(rtRes.json.RECEIPT) ? rtRes.json.RECEIPT : [];
       const todaySales = Math.round(
-        receiptList.reduce((sum, row) => sum + parseNumber(row?.lngActAmt ?? row?.lngSalAmt), 0)
+        receiptList.reduce((sum, row) => sum + parseNumber(row?.lngActAmt), 0)
       );
       const unpaidSales = Math.round(
         receiptList.reduce((sum, row) => sum + parseNumber(row?.lngOrderAmt), 0)
@@ -543,105 +594,57 @@ export default async function handler(req, res) {
       );
       const expectedSales = rawExpected > 0 ? rawExpected : todaySales + unpaidSales;
 
-      const authHeaders = { ...pncHeaders, Authorization: `Bearer ${session.token}` };
-      const monthKey = `${uid}:${todayStr}`;
-      const monthCached = pncMonthCache.get(monthKey);
-      let cumByDay = monthCached && monthCached.expiresAt > Date.now() ? monthCached.cumByDay : null;
+      const pastMap = await loadPastDaysMap(session, todayParts, todaySales, unpaidSales);
 
-      if (!cumByDay) {
-        try {
-          const monthRes = await fetch(`${BASE_URL}/pncapi/SYSTEM/sysCom.asmx/MainDashBoard3`, {
-            method: "POST",
-            headers: authHeaders,
-            body: JSON.stringify({
-              GROUP_CD: session.groupCd,
-              STORE_CD: session.storeCd,
-            }),
-          });
-          const monthJson = unwrapJson(await monthRes.text());
-          if (String(monthJson?.RESULT_CD) === "00" && Array.isArray(monthJson.List)) {
-            cumByDay = new Map();
-            for (const row of monthJson.List) {
-              const d = parseInt(row?.dtmDay, 10);
-              if (Number.isFinite(d)) {
-                cumByDay.set(d, Math.round(parseNumber(row?.nowTotAmt)));
-              }
-            }
-            pncMonthCache.set(monthKey, {
-              cumByDay,
-              expiresAt: Date.now() + 10 * 60 * 1000,
-            });
-          }
-        } catch (_) {}
+      // 1일 ~ 오늘 전체 일별 리스트 구성 (모두 실매출액 기준)
+      const dailySalesList = [];
+      let pastSum = 0;
+
+      for (let d = 1; d <= todayParts.dayNum; d++) {
+        const { weekday, weekdayIndex } = getWeekdayInfo(
+          todayParts.yearNum,
+          todayParts.monthNum,
+          d
+        );
+        const isToday = d === todayParts.dayNum;
+        const daySales = isToday ? todaySales : Math.round(pastMap.get(d) || 0);
+        if (!isToday) pastSum += daySales;
+
+        dailySalesList.push({
+          date: `${todayParts.yearMonth}-${pad2(d)}`,
+          day: d,
+          weekday,
+          weekdayIndex,
+          sales: daySales,
+          unpaidSales: isToday ? unpaidSales : 0,
+          expectedSales: isToday ? expectedSales : daySales,
+          isToday,
+          isRegularClosed: false,
+        });
       }
 
-      let monthSales = todaySales;
-      let prevWeekSales = 0;
-      let dailySalesList = [];
-
-      if (cumByDay) {
-        const cumYesterday = dayNum > 1 ? cumByDay.get(dayNum - 1) ?? 0 : 0;
-        const cumToday = cumByDay.get(dayNum) ?? cumYesterday;
-
-        monthSales =
-          dayNum === 1
-            ? Math.max(cumToday, todaySales)
-            : cumToday > cumYesterday
-            ? cumToday
-            : cumYesterday + todaySales;
-
-        if (dayNum > 7) {
-          const prevDay = dayNum - 7;
-          const cumPrev = cumByDay.get(prevDay) ?? 0;
-          const cumBeforePrev = prevDay > 1 ? cumByDay.get(prevDay - 1) ?? 0 : 0;
-          prevWeekSales = Math.max(0, cumPrev - cumBeforePrev);
-        }
-
-        for (let d = 1; d <= dayNum; d++) {
-          const { weekday, weekdayIndex } = getWeekdayInfo(
-            todayParts.yearNum,
-            todayParts.monthNum,
-            d
-          );
-          const isToday = d === dayNum;
-          let daySales = 0;
-          if (isToday) {
-            daySales = todaySales;
-          } else {
-            const cur = cumByDay.get(d) ?? 0;
-            const prev = d > 1 ? cumByDay.get(d - 1) ?? 0 : 0;
-            daySales = Math.max(0, cur - prev);
-          }
-
-          dailySalesList.push({
-            date: `${todayParts.yearMonth}-${pad2(d)}`,
-            day: d,
-            weekday,
-            weekdayIndex,
-            sales: daySales,
-            unpaidSales: isToday ? unpaidSales : 0,
-            expectedSales: isToday ? expectedSales : daySales,
-            isToday,
-          });
-        }
-      }
-
+      const monthSales = pastSum + todaySales;
+      const monthExpectedSales = monthSales + unpaidSales;
       const activeDays = dailySalesList.filter((item) => item.sales > 0).length;
       const monthDailyAvgSales =
-        activeDays > 0 ? Math.round(monthSales / activeDays) : Math.round(monthSales / Math.max(1, dayNum));
-      const monthExpectedSales = monthSales + unpaidSales;
+        activeDays > 0 ? Math.round(monthSales / activeDays) : Math.round(monthSales / Math.max(1, todayParts.dayNum));
+
+      const prevWeekDay = todayParts.dayNum - 7;
+      const prevWeekSales = prevWeekDay >= 1 ? Math.round(pastMap.get(prevWeekDay) || 0) : 0;
 
       return {
         connected: true,
         todaySales,
         unpaidSales,
-        unpaidLinked: true,
         expectedSales,
         monthSales,
         monthExpectedSales,
         monthDailyAvgSales,
         activeDays,
         prevWeekSales,
+        closedWeekdays,
+        isClosedToday: false,
+        dailySupported: true,
         dailySales: includeDaily ? dailySalesList : null,
         debugReason: "",
       };
@@ -652,9 +655,9 @@ export default async function handler(req, res) {
 
   try {
     const [yeoksamData, gfcData, goteatData] = await Promise.all([
-      fetchUnionPosStore("솔솥 역삼점", process.env.YEOKSAM_ID, process.env.YEOKSAM_PW),
-      fetchUnionPosStore("솔솥 GFC점", process.env.GFC_ID, process.env.GFC_PW),
-      fetchPncApiStore("갓잇 선릉점", process.env.GOTEAT_ID, process.env.GOTEAT_PW),
+      fetchUnionPosStore("솔솥 역삼점", process.env.YEOKSAM_ID, process.env.YEOKSAM_PW, []), // 무휴
+      fetchUnionPosStore("솔솥 GFC점", process.env.GFC_ID, process.env.GFC_PW, [0]), // 일요일 휴무
+      fetchPncApiStore("갓잇 선릉점", process.env.GOTEAT_ID, process.env.GOTEAT_PW, []), // 무휴
     ]);
 
     return res.status(200).json({
