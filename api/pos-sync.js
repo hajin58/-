@@ -19,14 +19,12 @@ function verifySessionCookie(req) {
   return sig === expected;
 }
 
-// 한국 시간(KST) 기준 YYYY-MM-DD 계산
 function getKstDateString(daysOffset = 0) {
   const now = new Date();
   const kst = new Date(now.getTime() + 9 * 60 * 60 * 1000 + daysOffset * 24 * 60 * 60 * 1000);
   return kst.toISOString().split("T")[0];
 }
 
-// 콤마가 포함된 숫자 문자열도 안전하게 변환 ("1,250,000" -> 1250000)
 function parseNumber(val) {
   if (typeof val === "number") return Number.isFinite(val) ? val : 0;
   if (val === null || val === undefined || val === "") return 0;
@@ -35,7 +33,15 @@ function parseNumber(val) {
   return Number.isFinite(num) ? num : 0;
 }
 
-// 응답 헤더에서 Set-Cookie 안전 추출 (프록시 커스텀 헤더 + 표준 헤더 모두 지원)
+function normalizeProxyUrl(raw) {
+  let url = String(raw || "").trim();
+  if (!url) return "";
+  if (!/^https?:\/\//i.test(url)) {
+    url = `https://${url}`;
+  }
+  return url.replace(/\/+$/, "");
+}
+
 function extractSetCookies(res) {
   const cookies = [];
   const customHeader = res.headers.get("x-upstream-cookies");
@@ -103,12 +109,13 @@ export default async function handler(req, res) {
   if (req.method === "OPTIONS") return res.status(200).end();
   if (req.method !== "GET") return res.status(405).json({ error: "Method not allowed" });
 
-  // ADMIN_PASSWORD가 설정되어 있다면 로그인된 세션만 매출 데이터 조회 허용
   if (process.env.ADMIN_PASSWORD && !verifySessionCookie(req)) {
     return res.status(401).json({ error: "인증이 필요합니다." });
   }
 
-  const BASE_URL = (process.env.UNION_PROXY_URL || "https://tiny-sun-a01d.pastel7074.workers.dev").replace(/\/$/, "");
+  const BASE_URL = normalizeProxyUrl(
+    process.env.UNION_PROXY_URL || "https://dearspoon-pos-proxy.pastel7074.workers.dev"
+  );
   const PROXY_SECRET = process.env.PROXY_SECRET || "";
 
   const commonHeaders = {
@@ -132,20 +139,18 @@ export default async function handler(req, res) {
     };
 
     if (!userId || !password) {
-      return { ...emptyResult, debugReason: "Vercel 환경변수(ID/PW) 미설정" };
+      return { ...emptyResult, debugReason: "환경변수(ID/PW) 미설정" };
     }
 
     const cookieMap = new Map();
 
     try {
-      // 1단계: 초기 접속으로 기본 세션 쿠키 확보
       const initRes = await fetch(`${BASE_URL}/`, {
         method: "GET",
         headers: commonHeaders,
       });
       mergeCookies(cookieMap, extractSetCookies(initRes));
 
-      // 2단계: /v2/loginCheck 자동 로그인
       const loginBody = new URLSearchParams({
         userId: String(userId).trim(),
         password: String(password).trim(),
@@ -186,11 +191,10 @@ export default async function handler(req, res) {
       if (cookieMap.size === 0) {
         return {
           ...emptyResult,
-          debugReason: "세션 쿠키(JSESSIONID) 수신 실패 - Worker 코드 확인 필요",
+          debugReason: "세션 쿠키 수신 실패 - Worker 코드 확인 필요",
         };
       }
 
-      // 3단계: /v2/onday 매출 조회 헬퍼
       async function fetchOneday(dateStr) {
         const response = await fetch(`${BASE_URL}/v2/onday`, {
           method: "POST",
@@ -216,7 +220,6 @@ export default async function handler(req, res) {
 
       let todayRes = await fetchOneday(todayStr);
 
-      // 세션 초기화를 위해 /v2/main 진입이 필요한 경우 1회 재시도
       if (!todayRes.ok || !todayRes.json || Object.keys(todayRes.json).length === 0) {
         const mainRes = await fetch(`${BASE_URL}/v2/main`, {
           method: "GET",
@@ -232,11 +235,10 @@ export default async function handler(req, res) {
       if (!todayRes.ok || !todayRes.json) {
         return {
           ...emptyResult,
-          debugReason: `매출 조회 응답 오류 (HTTP ${todayRes.status})`,
+          debugReason: `매출 조회 오류 (HTTP ${todayRes.status})`,
         };
       }
 
-      // 전주 동요일 매출 조회 (실패해도 오늘 매출은 정상 표시)
       const prevRes = await fetchOneday(prevWeekStr);
 
       const todayParsed = parseOnedaySales(todayRes.json);
@@ -269,7 +271,6 @@ export default async function handler(req, res) {
       fetchUnionPosStore("솔솥 GFC점", process.env.GFC_ID, process.env.GFC_PW),
     ]);
 
-    // 갓잇 선릉점: 추후 사용 중인 POS 종류에 맞춰 여기에 연동 함수 추가
     const goteatData =
       process.env.GOTEAT_ID && process.env.GOTEAT_PW && process.env.GOTEAT_POS_TYPE === "unionpos"
         ? await fetchUnionPosStore("갓잇 선릉점", process.env.GOTEAT_ID, process.env.GOTEAT_PW)
@@ -281,7 +282,7 @@ export default async function handler(req, res) {
             monthSales: 0,
             monthCount: 0,
             prevWeekSales: 0,
-            debugReason: "갓잇 선릉점 POS 연동 준비 중",
+            debugReason: "POS 연동 준비 중",
           };
 
     return res.status(200).json({
