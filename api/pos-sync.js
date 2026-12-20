@@ -2,11 +2,10 @@ import crypto from "crypto";
 
 const COOKIE_NAME = "dearspoon_session";
 
-// 3초 주기 조회 시 매번 로그인하지 않도록 서버 인스턴스 메모리 캐시 유지
-const unionSessionCache = new Map(); // userId -> { cookies: Map, expiresAt }
-const unionPrevWeekCache = new Map(); // userId:dateStr -> { prevWeekSales, expiresAt }
-const pncSessionCache = new Map(); // userId -> { token, groupCd, storeCd, subLease, sequence, language, expiresAt }
-const pncMonthCache = new Map(); // userId:dateStr -> { cumByDay: Map, expiresAt }
+const unionSessionCache = new Map();
+const unionPrevWeekCache = new Map();
+const pncSessionCache = new Map();
+const pncMonthCache = new Map();
 
 function verifySessionCookie(req) {
   const secret = process.env.SESSION_SECRET || process.env.ADMIN_PASSWORD || "dearspoon-fallback-secret";
@@ -29,9 +28,12 @@ function getKstDateParts(daysOffset = 0) {
   const now = new Date();
   const kst = new Date(now.getTime() + 9 * 60 * 60 * 1000 + daysOffset * 24 * 60 * 60 * 1000);
   const iso = kst.toISOString().split("T")[0];
-  const [, , day] = iso.split("-");
+  const [year, month, day] = iso.split("-");
   return {
     dateStr: iso,
+    year,
+    month,
+    yearMonth: `${year}-${month}`,
     dayNum: parseInt(day, 10),
   };
 }
@@ -155,6 +157,7 @@ export default async function handler(req, res) {
       unpaidSales: 0,
       expectedSales: 0,
       monthSales: 0,
+      monthDailyAvgSales: 0,
       prevWeekSales: 0,
       debugReason: "",
     };
@@ -279,7 +282,6 @@ export default async function handler(req, res) {
 
       const todayParsed = parseUnionOnedaySales(todayRes.json);
 
-      // 전주 동요일 매출은 15분 캐시
       const prevKey = `${uid}:${prevWeekStr}`;
       const prevCached = unionPrevWeekCache.get(prevKey);
       let prevWeekSales = 0;
@@ -295,12 +297,15 @@ export default async function handler(req, res) {
         });
       }
 
+      const dayOfMonth = Math.max(1, getKstDateParts(0).dayNum);
+
       return {
         connected: true,
         todaySales: todayParsed.sales,
         unpaidSales: 0,
         expectedSales: todayParsed.sales,
         monthSales: todayParsed.monthSales,
+        monthDailyAvgSales: Math.round(todayParsed.monthSales / dayOfMonth),
         prevWeekSales,
         debugReason: "",
       };
@@ -311,9 +316,111 @@ export default async function handler(req, res) {
 
   /* =========================================================
      2) PnC Office 신규 API 연동 (갓잇 선릉점 - pncapi.kr)
-        - getRealTimeReport로 현재 매출(lngActAmt), 미결제(lngOrderAmt), 예상 매출(lngExpAmt) 실시간 조회
-        - MainDashBoard3로 월 누적 매출 및 전주 동요일 비교
+        - getRealTimeReport: 현재 실매출(lngActAmt), 미결제(lngOrderAmt), 예상(lngExpAmt)
+        - 월별 매출 현황 API(환경변수 PNC_MONTHLY_API_PATH): 실매출액·영업일수 일평균 직접 조회
+        - MainDashBoard3: 월별 매출 API 미설정 시 폴백 및 전주 동요일 비교
   ========================================================= */
+  async function fetchPncMonthlyReport(authHeaders, session, dateParts) {
+    const customPath = (process.env.PNC_MONTHLY_API_PATH || "").trim();
+    const candidatePaths = customPath
+      ? [customPath]
+      : [
+          "/MISALES/SLS06_003RPT.asmx/getMonthlySales",
+          "/MISALES/SLS06_003RPT.asmx/getMonthReport",
+          "/MISALES/SLS06_003RPT.asmx/getSalesMonth",
+        ];
+
+    const ymCompact = `${dateParts.year}${dateParts.month}`;
+    const payloads = [
+      {
+        GROUP_CD: session.groupCd,
+        STORE_CD: session.storeCd,
+        START_YM: ymCompact,
+        END_YM: ymCompact,
+        START_DATE: `${dateParts.yearMonth}-01`,
+        END_DATE: dateParts.dateStr,
+      },
+      {
+        GROUP_CD: session.groupCd,
+        STORE_CD: session.storeCd,
+        STR_YM: ymCompact,
+        END_YM: ymCompact,
+      },
+    ];
+
+    for (const path of candidatePaths) {
+      const normalizedPath = path.startsWith("/") ? path : `/${path}`;
+      for (const body of payloads) {
+        try {
+          const res = await fetch(`${BASE_URL}/pncapi${normalizedPath}`, {
+            method: "POST",
+            headers: authHeaders,
+            body: JSON.stringify(body),
+          });
+          if (!res.ok) continue;
+          const json = unwrapJson(await res.text());
+          if (String(json?.RESULT_CD) !== "00") continue;
+
+          const rows = Array.isArray(json?.List)
+            ? json.List
+            : Array.isArray(json?.List2)
+            ? json.List2
+            : Array.isArray(json?.RECEIPT)
+            ? json.RECEIPT
+            : [];
+
+          const targetRow =
+            rows.find((r) => String(r?.strYM || r?.dtmYM || r?.YM || "").includes(ymCompact)) ||
+            rows[rows.length - 1];
+
+          if (!targetRow) continue;
+
+          const actualSales = Math.round(
+            parseNumber(
+              targetRow?.lngActAmt ??
+                targetRow?.lngSalAmt ??
+                targetRow?.ACT_AMT ??
+                targetRow?.SAL_AMT ??
+                0
+            )
+          );
+          const openDays = Math.round(
+            parseNumber(
+              targetRow?.intDays ??
+                targetRow?.lngDays ??
+                targetRow?.DAY_CNT ??
+                targetRow?.lngDayCnt ??
+                0
+            )
+          );
+          const dailyAvg = Math.round(
+            parseNumber(
+              targetRow?.lngDayAvgAmt ??
+                targetRow?.AVG_AMT ??
+                targetRow?.lngAvgAmt ??
+                0
+            )
+          );
+
+          if (actualSales > 0) {
+            return {
+              monthSales: actualSales,
+              monthDailyAvgSales:
+                dailyAvg > 0
+                  ? dailyAvg
+                  : openDays > 0
+                  ? Math.round(actualSales / openDays)
+                  : Math.round(actualSales / Math.max(1, dateParts.dayNum)),
+              source: "monthly_api",
+            };
+          }
+        } catch (_) {}
+      }
+    }
+
+    return null;
+  }
+
   async function fetchPncApiStore(storeName, userId, password) {
     const emptyResult = {
       connected: false,
@@ -322,6 +429,7 @@ export default async function handler(req, res) {
       unpaidLinked: false,
       expectedSales: 0,
       monthSales: 0,
+      monthDailyAvgSales: 0,
       prevWeekSales: 0,
       debugReason: "",
     };
@@ -410,10 +518,10 @@ export default async function handler(req, res) {
         session = login.session;
       }
 
-      const { dateStr: todayStr, dayNum } = getKstDateParts(0);
+      const dateParts = getKstDateParts(0);
+      const { dateStr: todayStr, dayNum } = dateParts;
       let rtRes = await fetchRealtimeReport(session, todayStr);
 
-      // 토큰 만료 시 1회 자동 재로그인 후 재조회
       if (!rtRes.ok) {
         pncSessionCache.delete(uid);
         const relogin = await loginPnc();
@@ -426,7 +534,6 @@ export default async function handler(req, res) {
         return { ...emptyResult, debugReason: `PnC 실시간 매출 조회 오류 (HTTP ${rtRes.status})` };
       }
 
-      // 현재 매출(lngActAmt), 미결제 금액(lngOrderAmt), 예상 실매출(lngExpAmt) 집계
       const receiptList = Array.isArray(rtRes.json.RECEIPT) ? rtRes.json.RECEIPT : [];
       const todaySales = Math.round(
         receiptList.reduce((sum, row) => sum + parseNumber(row?.lngActAmt ?? row?.lngSalAmt), 0)
@@ -439,13 +546,17 @@ export default async function handler(req, res) {
       );
       const expectedSales = rawExpected > 0 ? rawExpected : todaySales + unpaidSales;
 
-      // 월 누적 차트(MainDashBoard3)는 10분 캐시
       const authHeaders = { ...pncHeaders, Authorization: `Bearer ${session.token}` };
       const monthKey = `${uid}:${todayStr}`;
       const monthCached = pncMonthCache.get(monthKey);
-      let cumByDay = monthCached && monthCached.expiresAt > Date.now() ? monthCached.cumByDay : null;
+      let monthSnapshot =
+        monthCached && monthCached.expiresAt > Date.now() ? monthCached.data : null;
 
-      if (!cumByDay) {
+      if (!monthSnapshot) {
+        const directMonthly = await fetchPncMonthlyReport(authHeaders, session, dateParts);
+        let prevWeekSales = 0;
+        let cumByDay = null;
+
         try {
           const monthRes = await fetch(`${BASE_URL}/pncapi/SYSTEM/sysCom.asmx/MainDashBoard3`, {
             method: "POST",
@@ -458,41 +569,71 @@ export default async function handler(req, res) {
           const monthJson = unwrapJson(await monthRes.text());
           if (String(monthJson?.RESULT_CD) === "00" && Array.isArray(monthJson.List)) {
             cumByDay = new Map();
+            let activeDays = 0;
+            let prevActive = 0;
             for (const row of monthJson.List) {
               const d = parseInt(row?.dtmDay, 10);
               if (Number.isFinite(d)) {
-                cumByDay.set(d, Math.round(parseNumber(row?.nowTotAmt)));
+                const cum = Math.round(parseNumber(row?.nowTotAmt));
+                cumByDay.set(d, cum);
+                if (d <= dayNum && cum > prevActive) {
+                  activeDays += 1;
+                  prevActive = cum;
+                }
               }
             }
-            pncMonthCache.set(monthKey, {
-              cumByDay,
-              expiresAt: Date.now() + 10 * 60 * 1000,
-            });
+
+            if (dayNum > 7) {
+              const prevDay = dayNum - 7;
+              const cumPrev = cumByDay.get(prevDay) ?? 0;
+              const cumBeforePrev = prevDay > 1 ? cumByDay.get(prevDay - 1) ?? 0 : 0;
+              prevWeekSales = Math.max(0, cumPrev - cumBeforePrev);
+            }
+
+            const cumYesterday = dayNum > 1 ? cumByDay.get(dayNum - 1) ?? 0 : 0;
+            const cumToday = cumByDay.get(dayNum) ?? cumYesterday;
+            const fallbackMonthSales =
+              dayNum === 1
+                ? Math.max(cumToday, todaySales)
+                : cumToday > cumYesterday
+                ? cumToday
+                : cumYesterday + todaySales;
+
+            monthSnapshot = directMonthly
+              ? {
+                  monthSales: directMonthly.monthSales,
+                  monthDailyAvgSales: directMonthly.monthDailyAvgSales,
+                  prevWeekSales,
+                }
+              : {
+                  monthSales: fallbackMonthSales,
+                  monthDailyAvgSales:
+                    activeDays > 0 ? Math.round(fallbackMonthSales / activeDays) : fallbackMonthSales,
+                  prevWeekSales,
+                };
           }
         } catch (_) {}
-      }
 
-      let monthSales = todaySales;
-      let prevWeekSales = 0;
-
-      if (cumByDay) {
-        const cumYesterday = dayNum > 1 ? cumByDay.get(dayNum - 1) ?? 0 : 0;
-        const cumToday = cumByDay.get(dayNum) ?? cumYesterday;
-
-        if (dayNum === 1) {
-          monthSales = Math.max(cumToday, todaySales);
-        } else {
-          // 오늘 마감이 이미 반영되어 어제 누계보다 커진 경우 중복 합산 방지
-          monthSales = cumToday > cumYesterday ? cumToday : cumYesterday + todaySales;
+        if (!monthSnapshot && directMonthly) {
+          monthSnapshot = {
+            monthSales: directMonthly.monthSales,
+            monthDailyAvgSales: directMonthly.monthDailyAvgSales,
+            prevWeekSales: 0,
+          };
         }
 
-        if (dayNum > 7) {
-          const prevDay = dayNum - 7;
-          const cumPrev = cumByDay.get(prevDay) ?? 0;
-          const cumBeforePrev = prevDay > 1 ? cumByDay.get(prevDay - 1) ?? 0 : 0;
-          prevWeekSales = Math.max(0, cumPrev - cumBeforePrev);
+        if (monthSnapshot) {
+          pncMonthCache.set(monthKey, {
+            data: monthSnapshot,
+            expiresAt: Date.now() + 10 * 60 * 1000,
+          });
         }
       }
+
+      const monthSales = monthSnapshot?.monthSales ?? todaySales;
+      const monthDailyAvgSales =
+        monthSnapshot?.monthDailyAvgSales ?? Math.round(monthSales / Math.max(1, dayNum));
+      const prevWeekSales = monthSnapshot?.prevWeekSales ?? 0;
 
       return {
         connected: true,
@@ -501,6 +642,7 @@ export default async function handler(req, res) {
         unpaidLinked: true,
         expectedSales,
         monthSales,
+        monthDailyAvgSales,
         prevWeekSales,
         debugReason: "",
       };
