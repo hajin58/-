@@ -4,6 +4,7 @@ const COOKIE_NAME = "dearspoon_session";
 const WEEKDAYS = ["일", "월", "화", "수", "목", "금", "토"];
 
 const unionSessionCache = new Map();
+const unionPeriodCache = new Map(); // uid:YYYY-MM:dayNum -> { salesByDate: Map("YYYY-MM-DD" -> amt), expiresAt }
 const pncSessionCache = new Map();
 const pncDailyHistoryCache = new Map(); // uid:YYYY-MM:dayNum -> { pastMap: Map(day -> amt), expiresAt }
 
@@ -144,6 +145,25 @@ function parseUnionOnedaySales(data) {
   return { sales, monthSales };
 }
 
+// 유니온포스 /v2/sales/period/day HTML 내 myData.push({ ... }) 파싱
+function parseUnionPeriodDayHtml(html) {
+  const salesByDate = new Map();
+  const blockRegex = /myData\.push\(\{([\s\S]*?)\}\);/g;
+  let m;
+  while ((m = blockRegex.exec(html)) !== null) {
+    const block = m[1];
+    const dateMatch = block.match(/changeDateFormat\(\s*["'](\d{8})["']/);
+    const amtMatch = block.match(/ReceiveAmt\s*:\s*parseFloat\(\s*["']([^"']*)["']\s*\)/);
+    if (!dateMatch || !amtMatch) continue;
+
+    const rawDate = dateMatch[1];
+    const dateKey = `${rawDate.slice(0, 4)}-${rawDate.slice(4, 6)}-${rawDate.slice(6, 8)}`;
+    const amt = Math.round(parseNumber(amtMatch[1]));
+    salesByDate.set(dateKey, (salesByDate.get(dateKey) || 0) + amt);
+  }
+  return salesByDate;
+}
+
 function unwrapJson(text) {
   const raw = JSON.parse(text);
   if (raw && typeof raw.d === "string") {
@@ -197,10 +217,12 @@ export default async function handler(req, res) {
 
   /* =========================================================
      1) 유니온포스 연동 (솔솥 역삼점: 무휴 / 솔솥 GFC점: 일요일 휴무)
-        ※ /v2/onday는 오늘/월 누적만 반환하므로 과거 날짜를 억지 중복 조회하지 않음
+        - 3초 실시간 오늘/월 누적: /v2/onday
+        - 이번 달 전체 일별 매출 + 전주 동요일: /v2/sales/period/day (1회 조회 후 60분 캐시)
   ========================================================= */
   async function fetchUnionPosStore(storeName, userId, password, closedWeekdays = []) {
     const todayParts = getKstDateParts(0);
+    const prevWeekParts = getKstDateParts(-7);
     const isScheduledClosedToday = closedWeekdays.includes(todayParts.weekdayIndex);
 
     const emptyResult = {
@@ -215,7 +237,7 @@ export default async function handler(req, res) {
       prevWeekSales: 0,
       closedWeekdays,
       isClosedToday: isScheduledClosedToday,
-      dailySupported: false,
+      dailySupported: true,
       dailySales: includeDaily ? [] : null,
       debugReason: "",
     };
@@ -299,6 +321,43 @@ export default async function handler(req, res) {
       }
     }
 
+    async function fetchPeriodDayMap(cookieMap) {
+      const monthStartStr = `${todayParts.yearMonth}-01`;
+      // 월초(1~7일)에도 전주 동요일 비교가 가능하도록 시작일을 min(1일, 7일 전)으로 설정
+      const queryStartStr =
+        prevWeekParts.dateStr < monthStartStr ? prevWeekParts.dateStr : monthStartStr;
+
+      const qs = new URLSearchParams({
+        pageNo: "1",
+        rangeDate: `${queryStartStr} ~ ${todayParts.dateStr}`,
+        startDate: queryStartStr,
+        endDate: todayParts.dateStr,
+        includeReturnCancel: "",
+        salesFastSummaryApply: "Y",
+        pageSize: "40",
+      }).toString();
+
+      const response = await fetch(`${BASE_URL}/v2/sales/period/day?${qs}`, {
+        method: "GET",
+        headers: {
+          ...unionHeaders,
+          Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+          Cookie: serializeCookies(cookieMap),
+        },
+      });
+
+      const html = await response.text();
+      const isValidPage =
+        response.status === 200 &&
+        (/var\s+myData\s*=\s*\[\s*\];/i.test(html) || /id=["']tableList["']/i.test(html));
+
+      if (!isValidPage) {
+        return { ok: false, salesByDate: null };
+      }
+
+      return { ok: true, salesByDate: parseUnionPeriodDayHtml(html) };
+    }
+
     try {
       let cached = unionSessionCache.get(uid);
       let cookieMap = cached && cached.expiresAt > Date.now() ? cached.cookies : null;
@@ -333,28 +392,93 @@ export default async function handler(req, res) {
       }
 
       const todayParsed = parseUnionOnedaySales(todayRes.json);
-      const scheduledOpenDays = countScheduledOpenDays(
-        todayParts.yearNum,
-        todayParts.monthNum,
-        todayParts.dayNum,
-        closedWeekdays
-      );
-      const monthDailyAvgSales = Math.round(todayParsed.monthSales / scheduledOpenDays);
+
+      // 일별 매출 전체 Map (1회 조회 후 60분 캐시)
+      const periodCacheKey = `${uid}:${todayParts.yearMonth}:${todayParts.dayNum}`;
+      const cachedPeriod = unionPeriodCache.get(periodCacheKey);
+      let salesByDate =
+        cachedPeriod && cachedPeriod.expiresAt > Date.now() ? cachedPeriod.salesByDate : null;
+
+      if (!salesByDate) {
+        let periodRes = await fetchPeriodDayMap(cookieMap);
+        if (!periodRes.ok) {
+          unionSessionCache.delete(uid);
+          const relogin = await loginUnion();
+          if (relogin.ok) {
+            cookieMap = relogin.cookies;
+            periodRes = await fetchPeriodDayMap(cookieMap);
+          }
+        }
+        if (periodRes.ok && periodRes.salesByDate) {
+          salesByDate = periodRes.salesByDate;
+          unionPeriodCache.set(periodCacheKey, {
+            salesByDate,
+            expiresAt: Date.now() + 60 * 60 * 1000,
+          });
+        }
+      }
+
+      // 1일 ~ 오늘 전체 일별 리스트 구성 (오늘은 /v2/onday 실시간 값으로 덮어쓰기)
+      const dailySalesList = [];
+      let pastSum = 0;
+
+      if (salesByDate) {
+        for (let d = 1; d <= todayParts.dayNum; d++) {
+          const { weekday, weekdayIndex } = getWeekdayInfo(
+            todayParts.yearNum,
+            todayParts.monthNum,
+            d
+          );
+          const dateKey = `${todayParts.yearMonth}-${pad2(d)}`;
+          const isToday = d === todayParts.dayNum;
+          const daySales = isToday ? todayParsed.sales : Math.round(salesByDate.get(dateKey) || 0);
+          if (!isToday) pastSum += daySales;
+
+          dailySalesList.push({
+            date: dateKey,
+            day: d,
+            weekday,
+            weekdayIndex,
+            sales: daySales,
+            unpaidSales: 0,
+            expectedSales: daySales,
+            isToday,
+            isRegularClosed: closedWeekdays.includes(weekdayIndex) && daySales === 0,
+          });
+        }
+      }
+
+      const monthSales =
+        todayParsed.monthSales > 0 ? todayParsed.monthSales : pastSum + todayParsed.sales;
+
+      const activeDaysFromData = dailySalesList.filter((item) => item.sales > 0).length;
+      const activeDays =
+        activeDaysFromData > 0
+          ? activeDaysFromData
+          : countScheduledOpenDays(
+              todayParts.yearNum,
+              todayParts.monthNum,
+              todayParts.dayNum,
+              closedWeekdays
+            );
+
+      const monthDailyAvgSales = Math.round(monthSales / Math.max(1, activeDays));
+      const prevWeekSales = salesByDate ? Math.round(salesByDate.get(prevWeekParts.dateStr) || 0) : 0;
 
       return {
         connected: true,
         todaySales: todayParsed.sales,
         unpaidSales: 0,
         expectedSales: todayParsed.sales,
-        monthSales: todayParsed.monthSales,
-        monthExpectedSales: todayParsed.monthSales,
+        monthSales,
+        monthExpectedSales: monthSales,
         monthDailyAvgSales,
-        activeDays: scheduledOpenDays,
-        prevWeekSales: 0,
+        activeDays,
+        prevWeekSales,
         closedWeekdays,
         isClosedToday: isScheduledClosedToday && todayParsed.sales === 0,
-        dailySupported: false,
-        dailySales: includeDaily ? [] : null,
+        dailySupported: true,
+        dailySales: includeDaily ? dailySalesList : null,
         debugReason: "",
       };
     } catch (err) {
@@ -364,9 +488,6 @@ export default async function handler(req, res) {
 
   /* =========================================================
      2) PnC Office 신규 API 연동 (갓잇 선릉점: 무휴, 실매출액 lngActAmt 기준)
-        - 오늘 실시간: getRealTimeReport(today, today, DAY_ON: 0)
-        - 과거 일자별(1일~어제): getRealTimeReport(DAY_ON: 1) 우선 -> 날짜별 getRealTimeReport -> MainDashBoard3 폴백
-        - 월 누적 실매출 = 1일~어제 실매출 합 + 오늘 실시간 실매출 (누락 0원)
   ========================================================= */
   async function fetchPncApiStore(storeName, userId, password, closedWeekdays = []) {
     const emptyResult = {
@@ -462,7 +583,6 @@ export default async function handler(req, res) {
       }
     }
 
-    // 1일 ~ 어제까지의 정확한 일별 실매출액(lngActAmt) Map 확보 (60분 캐시)
     async function loadPastDaysMap(session, todayParts, liveTodaySales, liveUnpaidSales) {
       const cacheKey = `${uid}:${todayParts.yearMonth}:${todayParts.dayNum}`;
       const cached = pncDailyHistoryCache.get(cacheKey);
@@ -479,7 +599,6 @@ export default async function handler(req, res) {
       const monthStartStr = `${todayParts.yearMonth}-01`;
       const yesterdayStr = `${todayParts.yearMonth}-${pad2(todayParts.dayNum - 1)}`;
 
-      // 방법 A: getRealTimeReport(1일 ~ 어제, DAY_ON: 1) 일괄 조회
       const byDayRes = await callRealTimeReport(session, monthStartStr, yesterdayStr, 1);
       if (byDayRes.ok && Array.isArray(byDayRes.json?.RECEIPT)) {
         for (const row of byDayRes.json.RECEIPT) {
@@ -491,14 +610,12 @@ export default async function handler(req, res) {
         }
       }
 
-      // 방법 B: DAY_ON: 1에서 날짜 필드가 안 내려온 경우, 어제 1일 단건 조회로 날짜 필터 지원 여부 검증 후 1일~어제 조회
       if (pastMap.size === 0) {
         const yRes = await callRealTimeReport(session, yesterdayStr, yesterdayStr, 0);
         const yRows = yRes.ok && Array.isArray(yRes.json?.RECEIPT) ? yRes.json.RECEIPT : [];
         const yAct = Math.round(yRows.reduce((s, r) => s + parseNumber(r?.lngActAmt), 0));
         const yUnpaid = Math.round(yRows.reduce((s, r) => s + parseNumber(r?.lngOrderAmt), 0));
 
-        // 어제 데이터가 오늘과 그대로 복제된 게 아닌 경우에만 날짜별 실매출액 수집
         const filtersByDate = yRes.ok && (yAct !== liveTodaySales || yUnpaid !== liveUnpaidSales);
 
         if (filtersByDate) {
@@ -524,7 +641,6 @@ export default async function handler(req, res) {
         }
       }
 
-      // 방법 C: 폴백 (MainDashBoard3 누적 역산)
       if (pastMap.size === 0) {
         try {
           const authHeaders = { ...pncHeaders, Authorization: `Bearer ${session.token}` };
@@ -581,7 +697,6 @@ export default async function handler(req, res) {
         return { ...emptyResult, debugReason: `PnC 실시간 매출 조회 오류 (HTTP ${rtRes.status})` };
       }
 
-      // 오늘 실매출액(lngActAmt), 미결제(lngOrderAmt), 예상 실매출액(lngExpAmt)
       const receiptList = Array.isArray(rtRes.json.RECEIPT) ? rtRes.json.RECEIPT : [];
       const todaySales = Math.round(
         receiptList.reduce((sum, row) => sum + parseNumber(row?.lngActAmt), 0)
@@ -596,7 +711,6 @@ export default async function handler(req, res) {
 
       const pastMap = await loadPastDaysMap(session, todayParts, todaySales, unpaidSales);
 
-      // 1일 ~ 오늘 전체 일별 리스트 구성 (모두 실매출액 기준)
       const dailySalesList = [];
       let pastSum = 0;
 
@@ -627,7 +741,9 @@ export default async function handler(req, res) {
       const monthExpectedSales = monthSales + unpaidSales;
       const activeDays = dailySalesList.filter((item) => item.sales > 0).length;
       const monthDailyAvgSales =
-        activeDays > 0 ? Math.round(monthSales / activeDays) : Math.round(monthSales / Math.max(1, todayParts.dayNum));
+        activeDays > 0
+          ? Math.round(monthSales / activeDays)
+          : Math.round(monthSales / Math.max(1, todayParts.dayNum));
 
       const prevWeekDay = todayParts.dayNum - 7;
       const prevWeekSales = prevWeekDay >= 1 ? Math.round(pastMap.get(prevWeekDay) || 0) : 0;
