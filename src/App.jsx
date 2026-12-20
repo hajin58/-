@@ -6,11 +6,7 @@ import {
   ChevronRight,
   ChevronDown,
   ChevronUp,
-  Camera,
-  ExternalLink,
-  Video,
   AlertTriangle,
-  CheckCircle2,
   BarChart3,
   Home,
   Sun,
@@ -19,11 +15,11 @@ import {
   ArrowUpRight,
   ArrowDownRight,
   Minus,
-  Table,
-  Calendar,
+  List,
 } from 'lucide-react';
 
 const POLL_INTERVAL_MS = 3000;
+
 const WEEKDAY_ORDER = [
   { idx: 1, label: '월' },
   { idx: 2, label: '화' },
@@ -38,7 +34,6 @@ const INITIAL_STORES = {
   solsot_yeoksam: {
     name: '솔솥 역삼점',
     shortName: '솔솥 역삼',
-    brand: '솔솥',
     connected: false,
     todaySales: 0,
     unpaidSales: 0,
@@ -48,13 +43,15 @@ const INITIAL_STORES = {
     monthDailyAvgSales: 0,
     activeDays: 0,
     prevWeekSales: 0,
+    closedWeekdays: [],
+    isClosedToday: false,
+    dailySupported: false,
     dailySales: [],
     debugReason: '',
   },
   solsot_gfc: {
     name: '솔솥 GFC점',
     shortName: '솔솥 GFC',
-    brand: '솔솥',
     connected: false,
     todaySales: 0,
     unpaidSales: 0,
@@ -64,23 +61,27 @@ const INITIAL_STORES = {
     monthDailyAvgSales: 0,
     activeDays: 0,
     prevWeekSales: 0,
+    closedWeekdays: [0],
+    isClosedToday: false,
+    dailySupported: false,
     dailySales: [],
     debugReason: '',
   },
   goteat_seolleung: {
     name: '갓잇 선릉점',
     shortName: '갓잇 선릉',
-    brand: '갓잇',
     connected: false,
     todaySales: 0,
     unpaidSales: 0,
-    unpaidLinked: false,
     expectedSales: 0,
     monthSales: 0,
     monthExpectedSales: 0,
     monthDailyAvgSales: 0,
     activeDays: 0,
     prevWeekSales: 0,
+    closedWeekdays: [],
+    isClosedToday: false,
+    dailySupported: true,
     dailySales: [],
     debugReason: '',
   },
@@ -90,10 +91,10 @@ function formatWon(value) {
   return `${Math.round(Number(value || 0)).toLocaleString('ko-KR')}원`;
 }
 
-function formatManWon(value) {
+function formatMan(value) {
   const n = Number(value || 0);
   if (n <= 0) return '-';
-  if (n >= 1000000) return `${(n / 10000).toFixed(0)}만`;
+  if (n >= 1000000) return `${Math.round(n / 10000)}만`;
   if (n >= 10000) return `${(n / 10000).toFixed(1)}만`;
   return `${Math.round(n / 1000)}천`;
 }
@@ -111,7 +112,6 @@ function mergeStoreUpdate(prevStore, incomingStore) {
   if (Array.isArray(incomingStore.dailySales)) {
     nextDaily = incomingStore.dailySales;
   } else if (nextDaily.length > 0) {
-    // 3초 폴링 시 기존 일별 배열은 유지하면서 오늘 항목만 실시간 반영
     nextDaily = nextDaily.map((item) =>
       item.isToday
         ? {
@@ -147,7 +147,7 @@ export default function App() {
       localStorage.setItem('dearspoon_theme', darkMode ? 'dark' : 'light');
     } catch (_) {}
     const meta = document.querySelector('meta[name="theme-color"]');
-    if (meta) meta.setAttribute('content', darkMode ? '#0F1013' : '#F2F4F6');
+    if (meta) meta.setAttribute('content', darkMode ? '#0B0C0E' : '#F5F6F8');
   }, [darkMode]);
 
   useEffect(() => {
@@ -178,11 +178,10 @@ export default function App() {
     return (
       <div
         className={`min-h-[100dvh] flex flex-col items-center justify-center ${
-          darkMode ? 'bg-[#0F1013] text-white' : 'bg-[#F2F4F6] text-[#191F28]'
+          darkMode ? 'bg-[#0B0C0E] text-white' : 'bg-[#F5F6F8] text-[#191F28]'
         }`}
       >
-        <div className="w-9 h-9 rounded-full border-[3px] border-[#3182F6]/20 border-t-[#3182F6] animate-spin" />
-        <p className="mt-4 text-[13px] font-medium opacity-60">보안 연결 확인 중</p>
+        <div className="w-8 h-8 rounded-full border-[2.5px] border-[#3182F6]/20 border-t-[#3182F6] animate-spin" />
       </div>
     );
   }
@@ -201,7 +200,7 @@ export default function App() {
 }
 
 /* =========================
-   토스 스타일 6자리 PIN 로그인
+   6자리 PIN 로그인
 ========================= */
 function PinLoginScreen({ darkMode, onSuccess }) {
   const [pin, setPin] = useState('');
@@ -244,9 +243,7 @@ function PinLoginScreen({ darkMode, onSuccess }) {
       setError('');
       const next = pin + digit;
       setPin(next);
-      if (next.length === 6) {
-        submitPin(next);
-      }
+      if (next.length === 6) submitPin(next);
     },
     [pin, submitting, submitPin]
   );
@@ -258,61 +255,55 @@ function PinLoginScreen({ darkMode, onSuccess }) {
 
   useEffect(() => {
     const onKeyDown = (e) => {
-      if (e.key >= '0' && e.key <= '9') {
-        handleDigit(e.key);
-      } else if (e.key === 'Backspace') {
-        handleBackspace();
-      }
+      if (e.key >= '0' && e.key <= '9') handleDigit(e.key);
+      else if (e.key === 'Backspace') handleBackspace();
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [handleDigit, handleBackspace]);
 
-  const bg = darkMode ? 'bg-[#0F1013] text-white' : 'bg-white text-[#191F28]';
+  const bg = darkMode ? 'bg-[#0B0C0E] text-white' : 'bg-white text-[#191F28]';
   const subText = darkMode ? 'text-[#8B95A1]' : 'text-[#6B7684]';
   const keyHover = darkMode ? 'active:bg-white/10' : 'active:bg-[#F2F4F6]';
 
   return (
     <div className={`min-h-[100dvh] flex flex-col items-center justify-between px-6 py-12 ${bg}`}>
-      <div className="w-full max-w-[380px] flex-1 flex flex-col items-center justify-center">
-        <div className="w-12 h-12 rounded-2xl bg-[#3182F6] text-white flex items-center justify-center shadow-sm mb-5">
-          <Building2 className="w-6 h-6" />
+      <div className="w-full max-w-[360px] flex-1 flex flex-col items-center justify-center">
+        <div className="w-11 h-11 rounded-2xl bg-[#3182F6] text-white flex items-center justify-center mb-5">
+          <Building2 className="w-5 h-5" />
         </div>
-        <h1 className="text-[22px] font-bold tracking-tight">디어스푼</h1>
-        <p className={`text-[14px] mt-1.5 ${subText}`}>관리자 비밀번호 6자리를 눌러주세요</p>
+        <h1 className="text-[21px] font-bold tracking-tight">디어스푼</h1>
+        <p className={`text-[13.5px] mt-1.5 ${subText}`}>비밀번호 6자리 입력</p>
 
         <div className="flex items-center gap-4 mt-8 mb-4">
-          {[0, 1, 2, 3, 4, 5].map((idx) => {
-            const filled = idx < pin.length;
-            return (
-              <div
-                key={idx}
-                className={`w-3.5 h-3.5 rounded-full transition-all duration-150 ${
-                  filled
-                    ? 'bg-[#3182F6] scale-110'
-                    : darkMode
-                    ? 'bg-[#2C2E33]'
-                    : 'bg-[#E5E8EB]'
-                }`}
-              />
-            );
-          })}
+          {[0, 1, 2, 3, 4, 5].map((idx) => (
+            <div
+              key={idx}
+              className={`w-3 h-3 rounded-full transition-all duration-150 ${
+                idx < pin.length
+                  ? 'bg-[#3182F6] scale-110'
+                  : darkMode
+                  ? 'bg-[#26282E]'
+                  : 'bg-[#E5E8EB]'
+              }`}
+            />
+          ))}
         </div>
 
-        <div className="h-6 flex items-center justify-center">
-          {error && <p className="text-[13px] font-medium text-[#F04452]">{error}</p>}
-          {submitting && <p className="text-[13px] font-medium text-[#3182F6]">확인하고 있어요...</p>}
+        <div className="h-5 flex items-center justify-center">
+          {error && <p className="text-[12.5px] font-medium text-[#F04452]">{error}</p>}
+          {submitting && <p className="text-[12.5px] font-medium text-[#3182F6]">확인 중...</p>}
         </div>
       </div>
 
-      <div className="w-full max-w-[340px] pb-safe">
+      <div className="w-full max-w-[320px] pb-safe">
         <div className="grid grid-cols-3 gap-y-2 gap-x-4 text-center select-none">
           {['1', '2', '3', '4', '5', '6', '7', '8', '9'].map((num) => (
             <button
               key={num}
               type="button"
               onClick={() => handleDigit(num)}
-              className={`h-16 rounded-2xl text-[26px] font-semibold tabular-nums transition-colors ${keyHover}`}
+              className={`h-16 rounded-2xl text-[25px] font-semibold tabular-nums transition ${keyHover}`}
             >
               {num}
             </button>
@@ -320,14 +311,14 @@ function PinLoginScreen({ darkMode, onSuccess }) {
           <button
             type="button"
             onClick={() => setPin('')}
-            className={`h-16 rounded-2xl text-[14px] font-medium ${subText} ${keyHover}`}
+            className={`h-16 rounded-2xl text-[13.5px] font-medium ${subText} ${keyHover}`}
           >
             초기화
           </button>
           <button
             type="button"
             onClick={() => handleDigit('0')}
-            className={`h-16 rounded-2xl text-[26px] font-semibold tabular-nums transition-colors ${keyHover}`}
+            className={`h-16 rounded-2xl text-[25px] font-semibold tabular-nums transition ${keyHover}`}
           >
             0
           </button>
@@ -337,7 +328,7 @@ function PinLoginScreen({ darkMode, onSuccess }) {
             aria-label="지우기"
             className={`h-16 rounded-2xl flex items-center justify-center ${keyHover}`}
           >
-            <Delete className="w-6 h-6 opacity-75" />
+            <Delete className="w-5 h-5 opacity-70" />
           </button>
         </div>
       </div>
@@ -346,14 +337,12 @@ function PinLoginScreen({ darkMode, onSuccess }) {
 }
 
 /* =========================
-   매장별 월간 일매출 카드 (그래프 / 표 스위치 + 요일 표시)
+   매장별 월간 일매출 카드 (미니멀 그래프 ↔ 표 스위치, 비고 없음)
 ========================= */
 function DailySalesCard({
-  storeName,
+  store,
   monthLabel,
-  dailySales,
-  isGoteat = false,
-  loadingDaily = false,
+  loadingDaily,
   darkMode,
   cardBg,
   subtleBg,
@@ -365,20 +354,21 @@ function DailySalesCard({
   const [expandedTable, setExpandedTable] = useState(false);
   const chartScrollRef = useRef(null);
 
-  const list = Array.isArray(dailySales) ? dailySales : [];
+  const isGoteat = store.id === 'goteat_seolleung';
+  const closedWeekdays = store.closedWeekdays || [];
+  const list = Array.isArray(store.dailySales) ? store.dailySales : [];
+
   const maxSales = list.reduce(
     (max, item) => Math.max(max, Number(item.expectedSales || item.sales || 0)),
     0
   );
 
-  // 기본 선택 날짜를 오늘(가장 마지막 날)로 유지
   useEffect(() => {
     if (list.length > 0 && selectedDay === null) {
       setSelectedDay(list[list.length - 1].day);
     }
   }, [list, selectedDay]);
 
-  // 그래프 전환/로딩 시 오늘 날짜가 보이도록 우측 끝으로 부드럽게 스크롤
   useEffect(() => {
     if (viewMode === 'chart' && chartScrollRef.current && list.length > 0) {
       chartScrollRef.current.scrollLeft = chartScrollRef.current.scrollWidth;
@@ -388,110 +378,119 @@ function DailySalesCard({
   const activeItem =
     list.find((item) => item.day === selectedDay) || (list.length > 0 ? list[list.length - 1] : null);
 
-  // 요일별 평균 매출 (매출 > 0인 영업일 기준)
   const weekdayAverages = WEEKDAY_ORDER.map(({ idx, label }) => {
+    const isRegularClosed = closedWeekdays.includes(idx);
     const matched = list.filter((item) => item.weekdayIndex === idx && Number(item.sales) > 0);
     const avg =
       matched.length > 0
         ? Math.round(matched.reduce((acc, cur) => acc + Number(cur.sales), 0) / matched.length)
         : 0;
-    return { idx, label, avg, count: matched.length };
+    return { idx, label, avg, isRegularClosed };
   });
 
-  const getWeekdayColor = (weekdayIndex) => {
-    if (weekdayIndex === 0) return 'text-[#F04452]'; // 일요일
-    if (weekdayIndex === 6) return 'text-[#3182F6]'; // 토요일
+  const getWeekdayColor = (idx) => {
+    if (idx === 0) return 'text-[#F04452]';
+    if (idx === 6) return 'text-[#3182F6]';
     return mutedText;
   };
 
-  // 표 모드: 최신 날짜부터 위쪽에 표시 (7일 기본 + 전체 펼치기)
   const tableRowsDesc = [...list].reverse();
-  const visibleTableRows = expandedTable ? tableRowsDesc : tableRowsDesc.slice(0, 7);
-
-  const totalSalesSum = list.reduce((sum, item) => sum + Number(item.sales || 0), 0);
+  const visibleRows = expandedTable ? tableRowsDesc : tableRowsDesc.slice(0, 7);
   const openDaysCount = list.filter((item) => Number(item.sales || 0) > 0).length;
 
   return (
     <section className={`rounded-[24px] p-5 ${cardBg}`}>
-      {/* 상단 제목 + 그래프/표 스위치 */}
+      {/* 헤더 + 스위치 */}
       <div className="flex items-center justify-between gap-2">
-        <div className="min-w-0">
-          <h3 className="text-[15px] font-bold truncate">{storeName}</h3>
-          <p className={`text-[11.5px] mt-0.5 ${mutedText}`}>
-            {monthLabel} 일별 실매출 · {openDaysCount}일 영업
+        <div>
+          <div className="flex items-center gap-2">
+            <h3 className="text-[15.5px] font-bold tracking-tight">{store.name}</h3>
+            {closedWeekdays.includes(0) && (
+              <span className={`text-[10.5px] font-semibold px-2 py-0.5 rounded-full ${subtleBg} ${mutedText}`}>
+                일 휴무
+              </span>
+            )}
+          </div>
+          <p className={`text-[12px] mt-0.5 ${mutedText}`}>
+            {store.dailySupported
+              ? `${monthLabel} 일별 실매출 · ${openDaysCount}일 영업`
+              : `${monthLabel} 일별 실매출`}
           </p>
         </div>
 
-        {/* 스위치 버튼 */}
-        <div className={`inline-flex p-1 rounded-xl shrink-0 ${subtleBg}`}>
-          <button
-            type="button"
-            onClick={() => setViewMode('chart')}
-            className={`flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-[12px] font-bold transition ${
-              viewMode === 'chart'
-                ? darkMode
-                  ? 'bg-[#3182F6] text-white shadow-sm'
-                  : 'bg-white text-[#191F28] shadow-sm'
-                : mutedText
-            }`}
-          >
-            <BarChart3 className="w-3.5 h-3.5" />
-            그래프
-          </button>
-          <button
-            type="button"
-            onClick={() => setViewMode('table')}
-            className={`flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-[12px] font-bold transition ${
-              viewMode === 'table'
-                ? darkMode
-                  ? 'bg-[#3182F6] text-white shadow-sm'
-                  : 'bg-white text-[#191F28] shadow-sm'
-                : mutedText
-            }`}
-          >
-            <Table className="w-3.5 h-3.5" />
-            표
-          </button>
-        </div>
+        {store.dailySupported && (
+          <div className={`inline-flex p-1 rounded-xl ${subtleBg}`}>
+            <button
+              type="button"
+              onClick={() => setViewMode('chart')}
+              className={`flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-[12px] font-semibold transition ${
+                viewMode === 'chart'
+                  ? darkMode
+                    ? 'bg-[#2C2F36] text-white'
+                    : 'bg-white text-[#191F28] shadow-sm'
+                  : mutedText
+              }`}
+            >
+              <BarChart3 className="w-3.5 h-3.5" />
+              그래프
+            </button>
+            <button
+              type="button"
+              onClick={() => setViewMode('table')}
+              className={`flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-[12px] font-semibold transition ${
+                viewMode === 'table'
+                  ? darkMode
+                    ? 'bg-[#2C2F36] text-white'
+                    : 'bg-white text-[#191F28] shadow-sm'
+                  : mutedText
+              }`}
+            >
+              <List className="w-3.5 h-3.5" />
+              표
+            </button>
+          </div>
+        )}
       </div>
 
-      {/* 로딩 상태 */}
-      {loadingDaily && list.length === 0 ? (
+      {/* 유니온포스 일별 API 미연결 시 솔직한 안내 (거짓 중복 데이터 표시 방지) */}
+      {!store.dailySupported ? (
+        <div className={`mt-4 px-4 py-5 rounded-2xl text-center ${subtleBg}`}>
+          <p className="text-[13px] font-semibold">유니온포스 일별 매출 API 연결 대기</p>
+          <p className={`text-[11.5px] mt-1 leading-relaxed ${mutedText}`}>
+            오늘 실매출({formatWon(store.todaySales)})과 {monthLabel} 누적({formatWon(store.monthSales)})은
+            실시간 반영 중입니다.
+          </p>
+        </div>
+      ) : loadingDaily && list.length === 0 ? (
         <div className="mt-4 space-y-2.5">
-          <div className={`h-14 rounded-2xl animate-pulse ${subtleBg}`} />
+          <div className={`h-12 rounded-2xl animate-pulse ${subtleBg}`} />
           <div className={`h-36 rounded-2xl animate-pulse ${subtleBg}`} />
         </div>
       ) : list.length === 0 ? (
-        <div className={`mt-4 py-8 text-center rounded-2xl text-[12.5px] ${subtleBg} ${mutedText}`}>
-          일별 매출 데이터를 불러오는 중이거나 데이터가 없습니다.
+        <div className={`mt-4 py-7 text-center rounded-2xl text-[12.5px] ${subtleBg} ${mutedText}`}>
+          매출 데이터가 없습니다.
         </div>
       ) : (
         <>
-          {/* 요일별 평균 매출 요약 스트립 (월~일) */}
+          {/* 요일별 평균 요약 */}
           <div className="grid grid-cols-7 gap-1 mt-4">
             {weekdayAverages.map((w) => (
-              <div key={w.idx} className={`rounded-xl py-2 px-1 text-center ${subtleBg}`}>
+              <div key={w.idx} className={`rounded-xl py-2 px-0.5 text-center ${subtleBg}`}>
                 <p className={`text-[11px] font-bold ${getWeekdayColor(w.idx)}`}>{w.label}</p>
-                <p className="text-[10.5px] font-bold tabular-nums mt-1 truncate">
-                  {formatManWon(w.avg)}
+                <p className={`text-[10.5px] font-semibold tabular-nums mt-0.5 ${w.isRegularClosed ? mutedText : ''}`}>
+                  {w.isRegularClosed ? '휴무' : formatMan(w.avg)}
                 </p>
               </div>
             ))}
           </div>
 
-          {/* ================= 그래프 뷰 ================= */}
+          {/* 그래프 뷰 */}
           {viewMode === 'chart' && (
             <div className="mt-4">
-              {/* 선택된 날짜 상세 배너 */}
               {activeItem && (
-                <div
-                  className={`rounded-2xl px-3.5 py-2.5 mb-3 flex items-center justify-between gap-2 ${
-                    darkMode ? 'bg-[#22242A]' : 'bg-[#F7F9FC]'
-                  }`}
-                >
+                <div className="flex items-baseline justify-between mb-3 px-0.5">
                   <div className="flex items-center gap-1.5">
-                    <Calendar className="w-3.5 h-3.5 text-[#3182F6]" />
-                    <span className="text-[12.5px] font-bold">
+                    <span className="text-[13.5px] font-bold">
                       {monthLabel} {activeItem.day}일 (
                       <span className={getWeekdayColor(activeItem.weekdayIndex)}>
                         {activeItem.weekday}
@@ -499,15 +498,15 @@ function DailySalesCard({
                       )
                     </span>
                     {activeItem.isToday && (
-                      <span className="text-[10px] font-bold px-1.5 py-0.5 rounded bg-[#3182F6]/15 text-[#3182F6]">
+                      <span className="text-[10px] font-bold px-1.5 py-0.5 rounded-md bg-[#3182F6]/15 text-[#3182F6]">
                         오늘
                       </span>
                     )}
                   </div>
                   <div className="text-right tabular-nums">
-                    <p className="text-[13.5px] font-extrabold">{formatWon(activeItem.sales)}</p>
+                    <span className="text-[16px] font-extrabold">{formatWon(activeItem.sales)}</span>
                     {isGoteat && activeItem.isToday && Number(activeItem.unpaidSales) > 0 && (
-                      <p className="text-[10.5px] font-semibold text-[#3182F6]">
+                      <p className="text-[11px] font-semibold text-[#3182F6]">
                         예상 {formatWon(activeItem.expectedSales)}
                       </p>
                     )}
@@ -515,22 +514,18 @@ function DailySalesCard({
                 </div>
               )}
 
-              {/* 가로 스크롤 바 차트 (1일 ~ 오늘) */}
-              <div
-                ref={chartScrollRef}
-                className="overflow-x-auto no-scrollbar pb-1"
-              >
+              <div ref={chartScrollRef} className="overflow-x-auto no-scrollbar pb-2">
                 <div
-                  className="flex items-end gap-2 pt-5 px-1"
+                  className="flex items-end gap-2 pt-4 px-1"
                   style={{ minWidth: `${Math.max(list.length * 36, 300)}px` }}
                 >
                   {list.map((item) => {
                     const isSelected = activeItem?.day === item.day;
                     const salesVal = Number(item.sales || 0);
                     const unpaidVal = isGoteat && item.isToday ? Number(item.unpaidSales || 0) : 0;
-                    const totalHeightPct =
+                    const barPct =
                       maxSales > 0 ? Math.max(salesVal > 0 ? 8 : 2, (salesVal / maxSales) * 100) : 2;
-                    const unpaidHeightPct =
+                    const unpaidPct =
                       maxSales > 0 && unpaidVal > 0 ? Math.max(5, (unpaidVal / maxSales) * 100) : 0;
 
                     return (
@@ -538,52 +533,44 @@ function DailySalesCard({
                         key={item.date}
                         type="button"
                         onClick={() => setSelectedDay(item.day)}
-                        className="flex flex-col items-center flex-1 min-w-[28px] group focus:outline-none"
+                        className="flex flex-col items-center flex-1 min-w-[28px] focus:outline-none"
                       >
-                        {/* 막대 상단 만원 단위 라벨 */}
                         <span
                           className={`text-[9.5px] tabular-nums mb-1 font-semibold ${
                             isSelected ? 'text-[#3182F6] font-bold' : mutedText
                           }`}
                         >
-                          {salesVal > 0 ? formatManWon(salesVal) : ''}
+                          {salesVal > 0 ? formatMan(salesVal) : ''}
                         </span>
 
-                        {/* 막대 영역 */}
-                        <div className="h-[116px] w-full flex flex-col justify-end items-center">
-                          {unpaidHeightPct > 0 && (
+                        <div className="h-[112px] w-full flex flex-col justify-end items-center">
+                          {unpaidPct > 0 && (
                             <div
-                              style={{ height: `${Math.min(unpaidHeightPct, 35)}%` }}
-                              className="w-[16px] rounded-t-md bg-[#F59E0B]/80 mb-0.5"
-                              title="미결제 금액"
+                              style={{ height: `${Math.min(unpaidPct, 35)}%` }}
+                              className="w-[14px] rounded-t-full bg-[#F59E0B] mb-0.5"
                             />
                           )}
                           <div
-                            style={{ height: `${Math.min(totalHeightPct, 100 - unpaidHeightPct)}%` }}
-                            className={`w-[16px] transition-all duration-300 ${
-                              unpaidHeightPct > 0 ? 'rounded-b-md' : 'rounded-md'
+                            style={{ height: `${Math.min(barPct, 100 - unpaidPct)}%` }}
+                            className={`w-[14px] transition-all duration-300 ${
+                              unpaidPct > 0 ? 'rounded-b-md' : 'rounded-full'
                             } ${
                               salesVal === 0
                                 ? darkMode
-                                  ? 'bg-white/10'
+                                  ? 'bg-white/[0.08]'
                                   : 'bg-[#E5E8EB]'
                                 : isSelected
-                                ? 'bg-[#3182F6] shadow-[0_2px_8px_rgba(49,130,246,0.35)]'
+                                ? 'bg-[#3182F6]'
                                 : item.isToday
-                                ? 'bg-[#3182F6]/80'
-                                : item.weekdayIndex === 0 || item.weekdayIndex === 6
-                                ? darkMode
-                                  ? 'bg-[#64A8FF]/70'
-                                  : 'bg-[#90C2FF]'
+                                ? 'bg-[#3182F6]/75'
                                 : darkMode
-                                ? 'bg-[#3B3F4A]'
-                                : 'bg-[#D1D6DB]'
+                                ? 'bg-[#3A3E48]'
+                                : 'bg-[#CFD5DC]'
                             }`}
                           />
                         </div>
 
-                        {/* 날짜 + 요일 */}
-                        <div className="mt-2 text-center leading-tight">
+                        <div className="mt-2 text-center leading-none">
                           <p
                             className={`text-[11px] tabular-nums ${
                               isSelected || item.isToday ? 'font-extrabold text-[#3182F6]' : 'font-semibold'
@@ -591,7 +578,7 @@ function DailySalesCard({
                           >
                             {item.day}
                           </p>
-                          <p className={`text-[10px] font-bold mt-0.5 ${getWeekdayColor(item.weekdayIndex)}`}>
+                          <p className={`text-[10px] font-bold mt-1 ${getWeekdayColor(item.weekdayIndex)}`}>
                             {item.weekday}
                           </p>
                         </div>
@@ -600,47 +587,39 @@ function DailySalesCard({
                   })}
                 </div>
               </div>
-              <p className={`text-[10.5px] text-right mt-1.5 ${mutedText}`}>
-                막대를 눌러 날짜별 금액 확인 · 좌우 스크롤
-              </p>
             </div>
           )}
 
-          {/* ================= 표 뷰 ================= */}
+          {/* 표 뷰 (SIMPLE IS THE BEST: 날짜·요일 / 실매출액 2컬럼만) */}
           {viewMode === 'table' && (
             <div className="mt-4">
-              <div
-                className={`grid grid-cols-12 text-[11px] font-semibold pb-2 border-b ${divider} ${mutedText}`}
-              >
-                <div className="col-span-4">날짜 (요일)</div>
-                <div className="col-span-5 text-right">실매출액</div>
-                <div className="col-span-3 text-right">비고</div>
+              <div className={`flex items-center justify-between text-[11.5px] font-semibold pb-2 border-b ${divider} ${mutedText}`}>
+                <span>날짜</span>
+                <span>실매출액</span>
               </div>
 
               <div className={`divide-y ${divider}`}>
-                {visibleTableRows.map((item) => {
+                {visibleRows.map((item) => {
                   const salesVal = Number(item.sales || 0);
                   const unpaidVal = Number(item.unpaidSales || 0);
                   const expectedVal = Number(item.expectedSales || salesVal);
-                  const barPct = maxSales > 0 ? Math.round((salesVal / maxSales) * 100) : 0;
+                  const isClosed = closedWeekdays.includes(item.weekdayIndex) && salesVal === 0;
 
                   return (
                     <div
                       key={item.date}
-                      className={`grid grid-cols-12 items-center py-2.5 text-[13px] ${
+                      className={`flex items-center justify-between py-3 ${
                         item.isToday
                           ? darkMode
-                            ? 'bg-[#3182F6]/10 -mx-2 px-2 rounded-xl'
-                            : 'bg-[#F2F7FF] -mx-2 px-2 rounded-xl'
+                            ? 'bg-[#3182F6]/10 -mx-2.5 px-2.5 rounded-xl'
+                            : 'bg-[#F2F7FF] -mx-2.5 px-2.5 rounded-xl'
                           : ''
                       }`}
                     >
-                      <div className="col-span-4 flex items-center gap-1.5">
-                        <span className="font-bold tabular-nums">
-                          {item.day}일
-                        </span>
+                      <div className="flex items-center gap-2">
+                        <span className="text-[13.5px] font-bold tabular-nums w-8">{item.day}일</span>
                         <span
-                          className={`text-[11px] font-bold px-1.5 py-0.5 rounded ${
+                          className={`text-[11px] font-bold w-5 h-5 rounded-md flex items-center justify-center ${
                             item.weekdayIndex === 0
                               ? darkMode
                                 ? 'bg-[#F04452]/15 text-[#FF6B76]'
@@ -655,33 +634,18 @@ function DailySalesCard({
                           {item.weekday}
                         </span>
                         {item.isToday && (
-                          <span className="text-[10px] font-bold text-[#3182F6]">오늘</span>
+                          <span className="text-[10.5px] font-bold text-[#3182F6]">오늘</span>
                         )}
                       </div>
 
-                      <div className="col-span-5 text-right tabular-nums">
-                        <p className={`font-bold ${salesVal === 0 ? mutedText : ''}`}>
-                          {salesVal > 0 ? formatWon(salesVal) : '휴무 / 0원'}
+                      <div className="text-right tabular-nums">
+                        <p className={`text-[14px] font-bold ${salesVal === 0 ? mutedText : ''}`}>
+                          {isClosed ? '정기휴무' : salesVal > 0 ? formatWon(salesVal) : '0원'}
                         </p>
                         {isGoteat && item.isToday && unpaidVal > 0 && (
-                          <p className="text-[10.5px] font-semibold text-[#3182F6]">
+                          <p className="text-[11px] font-semibold text-[#3182F6] mt-0.5">
                             예상 {formatWon(expectedVal)}
                           </p>
-                        )}
-                      </div>
-
-                      <div className="col-span-3 pl-2 flex justify-end items-center">
-                        {isGoteat && item.isToday && unpaidVal > 0 ? (
-                          <span className="text-[10.5px] font-bold text-[#F59E0B] tabular-nums">
-                            +{formatManWon(unpaidVal)}
-                          </span>
-                        ) : (
-                          <div className={`w-12 h-1.5 rounded-full overflow-hidden ${subtleBg}`}>
-                            <div
-                              style={{ width: `${barPct}%` }}
-                              className="h-full rounded-full bg-[#3182F6]"
-                            />
-                          </div>
                         )}
                       </div>
                     </div>
@@ -689,12 +653,11 @@ function DailySalesCard({
                 })}
               </div>
 
-              {/* 전체 날짜 펼치기 / 접기 */}
               {tableRowsDesc.length > 7 && (
                 <button
                   type="button"
                   onClick={() => setExpandedTable((prev) => !prev)}
-                  className={`w-full mt-3 py-2.5 rounded-xl text-[12px] font-bold flex items-center justify-center gap-1 transition ${subtleBg} ${mutedText}`}
+                  className={`w-full mt-3 py-2.5 rounded-xl text-[12px] font-semibold flex items-center justify-center gap-1 transition ${subtleBg} ${mutedText}`}
                 >
                   {expandedTable ? (
                     <>
@@ -702,20 +665,11 @@ function DailySalesCard({
                     </>
                   ) : (
                     <>
-                      {monthLabel} 전체 {tableRowsDesc.length}일 펼쳐보기{' '}
-                      <ChevronDown className="w-3.5 h-3.5" />
+                      {monthLabel} 전체 {tableRowsDesc.length}일 보기 <ChevronDown className="w-3.5 h-3.5" />
                     </>
                   )}
                 </button>
               )}
-
-              {/* 표 합계 요약 */}
-              <div
-                className={`mt-3 pt-3 border-t ${divider} flex items-center justify-between text-[12.5px] tabular-nums`}
-              >
-                <span className={mutedText}>표시 기간 실매출 합계</span>
-                <span className="font-extrabold">{formatWon(totalSalesSum)}</span>
-              </div>
             </div>
           )}
         </>
@@ -725,10 +679,10 @@ function DailySalesCard({
 }
 
 /* =========================
-   메인 모바일 대시보드
+   메인 모바일 대시보드 (CCTV 제거 · 2탭 미니멀)
 ========================= */
 function DashboardShell({ darkMode, onToggleTheme, onLogout }) {
-  const [activeTab, setActiveTab] = useState('home'); // home | compare | cctv
+  const [activeTab, setActiveTab] = useState('home'); // home | compare
   const [selectedStore, setSelectedStore] = useState('all'); // all | solsot_yeoksam | solsot_gfc | goteat_seolleung
   const [posData, setPosData] = useState(INITIAL_STORES);
   const [initialLoading, setInitialLoading] = useState(true);
@@ -748,10 +702,7 @@ function DashboardShell({ darkMode, onToggleTheme, onLogout }) {
 
       try {
         const url = withDaily ? '/api/pos-sync?daily=1' : '/api/pos-sync';
-        const res = await fetch(url, {
-          credentials: 'include',
-          cache: 'no-store',
-        });
+        const res = await fetch(url, { credentials: 'include', cache: 'no-store' });
         if (res.status === 401) {
           onLogout();
           return;
@@ -785,7 +736,6 @@ function DashboardShell({ darkMode, onToggleTheme, onLogout }) {
     [onLogout]
   );
 
-  // 첫 진입 시 daily=1로 전체 일매출 로드 → 이후 3초마다 가볍게 실시간 갱신
   useEffect(() => {
     let cancelled = false;
     let timerId = null;
@@ -842,13 +792,15 @@ function DashboardShell({ darkMode, onToggleTheme, onLogout }) {
         connected: Boolean(target.connected),
         todaySales,
         unpaidSales,
-        unpaidLinked: Boolean(target.unpaidLinked),
         expectedSales,
         monthSales,
         monthExpectedSales,
         monthDailyAvgSales: Number(target.monthDailyAvgSales || 0),
         activeDays: Number(target.activeDays || 0),
         prevWeekSales: Number(target.prevWeekSales || 0),
+        isClosedToday: Boolean(target.isClosedToday),
+        closedWeekdays: target.closedWeekdays || [],
+        dailySupported: Boolean(target.dailySupported),
         dailySales: target.dailySales || [],
         debugReason: target.debugReason || '',
         connectedCount: target.connected ? 1 : 0,
@@ -860,7 +812,6 @@ function DashboardShell({ darkMode, onToggleTheme, onLogout }) {
     const expectedSales = todaySales + unpaidSales;
     const monthSales = storeList.reduce((acc, s) => acc + Number(s.monthSales || 0), 0);
     const monthExpectedSales = monthSales + unpaidSales;
-    const prevWeekSales = storeList.reduce((acc, s) => acc + Number(s.prevWeekSales || 0), 0);
     const connectedCount = storeList.filter((s) => s.connected).length;
     const errorItem = storeList.find((s) => !s.connected && s.debugReason);
 
@@ -871,13 +822,15 @@ function DashboardShell({ darkMode, onToggleTheme, onLogout }) {
       connectedCount,
       todaySales,
       unpaidSales,
-      unpaidLinked: Boolean(posData.goteat_seolleung?.unpaidLinked),
       expectedSales,
       monthSales,
       monthExpectedSales,
       monthDailyAvgSales: 0,
       activeDays: 0,
-      prevWeekSales,
+      prevWeekSales: 0,
+      isClosedToday: false,
+      closedWeekdays: [],
+      dailySupported: false,
       dailySales: [],
       debugReason: errorItem ? `${errorItem.shortName}: ${errorItem.debugReason}` : '',
     };
@@ -885,7 +838,7 @@ function DashboardShell({ darkMode, onToggleTheme, onLogout }) {
 
   const view = getCurrentView();
   const isGoteat = selectedStore === 'goteat_seolleung';
-  const showExpectedBox = isGoteat || (selectedStore === 'all' && view.unpaidSales > 0);
+  const showExpectedBlock = isGoteat || (selectedStore === 'all' && view.unpaidSales > 0);
 
   const now = new Date();
   const currentMonth = now.getMonth() + 1;
@@ -906,38 +859,32 @@ function DashboardShell({ darkMode, onToggleTheme, onLogout }) {
     };
   })();
 
-  const pageBg = darkMode ? 'bg-[#0F1013] text-[#F2F4F6]' : 'bg-[#F2F4F6] text-[#191F28]';
+  const pageBg = darkMode ? 'bg-[#0B0C0E] text-[#F5F6F8]' : 'bg-[#F5F6F8] text-[#191F28]';
   const cardBg = darkMode
-    ? 'bg-[#18191D] border border-white/[0.06]'
-    : 'bg-white border border-black/[0.03] shadow-[0_1px_3px_rgba(0,0,0,0.03)]';
-  const subtleBg = darkMode ? 'bg-[#22242A]' : 'bg-[#F2F4F6]';
+    ? 'bg-[#15161A]'
+    : 'bg-white shadow-[0_1px_2px_rgba(0,0,0,0.03)]';
+  const subtleBg = darkMode ? 'bg-[#1F2127]' : 'bg-[#F2F4F6]';
   const mutedText = darkMode ? 'text-[#8B95A1]' : 'text-[#6B7684]';
-  const divider = darkMode ? 'border-white/[0.07]' : 'border-[#F2F4F6]';
-
-  const cctvList = [
-    { name: '솔솥 역삼점', url: import.meta.env.VITE_YEOKSAM_CCTV_URL || '' },
-    { name: '솔솥 GFC점', url: import.meta.env.VITE_GFC_CCTV_URL || '' },
-    { name: '갓잇 선릉점', url: import.meta.env.VITE_GOTEAT_CCTV_URL || '' },
-  ];
+  const divider = darkMode ? 'border-white/[0.06]' : 'border-[#F0F2F5]';
 
   const totalTodayAll = storeList.reduce((sum, s) => sum + Number(s.todaySales || 0), 0);
   const totalMonthAll = storeList.reduce((sum, s) => sum + Number(s.monthSales || 0), 0);
 
   return (
     <div className={`min-h-[100dvh] ${pageBg} transition-colors duration-200`}>
-      <div className="max-w-[480px] mx-auto min-h-[100dvh] flex flex-col relative pb-24">
-        {/* 상단 슬림 헤더 */}
+      <div className="max-w-[460px] mx-auto min-h-[100dvh] flex flex-col relative pb-28">
+        {/* 상단 헤더 */}
         <header
           className={`sticky top-0 z-30 px-5 pt-4 pb-3 backdrop-blur-xl ${
-            darkMode ? 'bg-[#0F1013]/85' : 'bg-[#F2F4F6]/85'
+            darkMode ? 'bg-[#0B0C0E]/85' : 'bg-[#F5F6F8]/85'
           }`}
         >
           <div className="flex items-center justify-between">
             <div>
               <div className="flex items-center gap-2">
-                <span className="text-[19px] font-bold tracking-tight">디어스푼</span>
+                <span className="text-[20px] font-extrabold tracking-tight">디어스푼</span>
                 <span
-                  className={`inline-flex items-center gap-1 text-[11px] font-semibold px-2 py-0.5 rounded-full ${
+                  className={`inline-flex items-center gap-1 text-[10.5px] font-bold px-2 py-0.5 rounded-full ${
                     view.connected
                       ? darkMode
                         ? 'bg-[#00C471]/15 text-[#00D67B]'
@@ -947,12 +894,8 @@ function DashboardShell({ darkMode, onToggleTheme, onLogout }) {
                       : 'bg-[#FFECEE] text-[#E11D48]'
                   }`}
                 >
-                  <span
-                    className={`w-1.5 h-1.5 rounded-full ${
-                      view.connected ? 'bg-current animate-pulse' : 'bg-current'
-                    }`}
-                  />
-                  {view.connected ? 'LIVE 3초' : '점검필요'}
+                  <span className={`w-1.5 h-1.5 rounded-full bg-current ${view.connected ? 'animate-pulse' : ''}`} />
+                  LIVE
                 </span>
               </div>
               <p className={`text-[12px] mt-0.5 tabular-nums ${mutedText}`}>
@@ -966,7 +909,7 @@ function DashboardShell({ darkMode, onToggleTheme, onLogout }) {
                 disabled={manualSpinning}
                 aria-label="새로고침"
                 className={`w-9 h-9 rounded-full flex items-center justify-center transition active:scale-95 ${
-                  darkMode ? 'bg-[#1E2026] text-slate-200' : 'bg-white text-[#333D4B] shadow-sm'
+                  darkMode ? 'bg-[#1B1D22] text-slate-200' : 'bg-white text-[#333D4B] shadow-sm'
                 }`}
               >
                 <RefreshCw className={`w-4 h-4 ${manualSpinning ? 'animate-spin text-[#3182F6]' : ''}`} />
@@ -975,7 +918,7 @@ function DashboardShell({ darkMode, onToggleTheme, onLogout }) {
                 onClick={onToggleTheme}
                 aria-label="테마 전환"
                 className={`w-9 h-9 rounded-full flex items-center justify-center transition active:scale-95 ${
-                  darkMode ? 'bg-[#1E2026] text-amber-300' : 'bg-white text-[#333D4B] shadow-sm'
+                  darkMode ? 'bg-[#1B1D22] text-amber-300' : 'bg-white text-[#333D4B] shadow-sm'
                 }`}
               >
                 {darkMode ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
@@ -984,7 +927,7 @@ function DashboardShell({ darkMode, onToggleTheme, onLogout }) {
                 onClick={onLogout}
                 aria-label="잠금"
                 className={`w-9 h-9 rounded-full flex items-center justify-center transition active:scale-95 ${
-                  darkMode ? 'bg-[#1E2026] text-slate-300' : 'bg-white text-[#333D4B] shadow-sm'
+                  darkMode ? 'bg-[#1B1D22] text-slate-300' : 'bg-white text-[#333D4B] shadow-sm'
                 }`}
               >
                 <Lock className="w-4 h-4" />
@@ -994,7 +937,7 @@ function DashboardShell({ darkMode, onToggleTheme, onLogout }) {
 
           {/* 매장 필터 칩 */}
           {activeTab === 'home' && (
-            <div className="flex gap-2 overflow-x-auto no-scrollbar mt-3.5 pb-0.5">
+            <div className="flex gap-1.5 overflow-x-auto no-scrollbar mt-3.5 pb-0.5">
               {[
                 { id: 'all', label: '전체', dot: null },
                 ...storeList.map((s) => ({ id: s.id, label: s.shortName, dot: s.connected })),
@@ -1004,14 +947,14 @@ function DashboardShell({ darkMode, onToggleTheme, onLogout }) {
                   <button
                     key={chip.id}
                     onClick={() => setSelectedStore(chip.id)}
-                    className={`px-3.5 py-2 rounded-full text-[13px] font-semibold whitespace-nowrap flex items-center gap-1.5 transition-all active:scale-95 ${
+                    className={`px-3.5 py-2 rounded-full text-[13px] font-semibold whitespace-nowrap flex items-center gap-1.5 transition active:scale-95 ${
                       active
                         ? darkMode
-                          ? 'bg-white text-[#191F28]'
+                          ? 'bg-white text-[#111317]'
                           : 'bg-[#191F28] text-white'
                         : darkMode
-                        ? 'bg-[#18191D] text-[#9BA1A6] border border-white/[0.06]'
-                        : 'bg-white text-[#4E5968] border border-black/[0.04]'
+                        ? 'bg-[#15161A] text-[#9BA1A6]'
+                        : 'bg-white text-[#4E5968]'
                     }`}
                   >
                     <span>{chip.label}</span>
@@ -1029,24 +972,23 @@ function DashboardShell({ darkMode, onToggleTheme, onLogout }) {
           )}
         </header>
 
-        {/* 본문 영역 */}
+        {/* 본문 */}
         <main className="px-5 space-y-3.5 flex-1">
           {/* ================= TAB 1: 매출 홈 ================= */}
           {activeTab === 'home' && (
             <>
-              {/* 에러 알림 배너 */}
               {!initialLoading && view.debugReason && !view.connected && (
                 <div
                   className={`rounded-2xl px-4 py-3.5 flex items-start justify-between gap-3 ${
                     darkMode
-                      ? 'bg-[#F04452]/12 border border-[#F04452]/25 text-[#FF8A93]'
-                      : 'bg-[#FFF0F1] border border-[#FFD6DA] text-[#D92D3A]'
+                      ? 'bg-[#F04452]/12 text-[#FF8A93]'
+                      : 'bg-[#FFF0F1] text-[#D92D3A]'
                   }`}
                 >
                   <div className="flex items-start gap-2.5 min-w-0">
                     <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
                     <div className="text-[12.5px] leading-snug break-all">
-                      <p className="font-bold">POS 연결 확인이 필요해요</p>
+                      <p className="font-bold">연결 확인 필요</p>
                       <p className="opacity-85 mt-0.5">{view.debugReason}</p>
                     </div>
                   </div>
@@ -1059,8 +1001,8 @@ function DashboardShell({ darkMode, onToggleTheme, onLogout }) {
                 </div>
               )}
 
-              {/* 1. 오늘 실매출 + 예상매출 히어로 카드 */}
-              <section className={`rounded-[24px] p-5 ${cardBg}`}>
+              {/* 1. 오늘 실매출 + 예상 실매출 히어로 카드 */}
+              <section className={`rounded-[26px] p-6 ${cardBg}`}>
                 <div className="flex items-center justify-between">
                   <span className={`text-[13px] font-semibold ${mutedText}`}>
                     {view.name} 오늘 실매출액
@@ -1076,18 +1018,25 @@ function DashboardShell({ darkMode, onToggleTheme, onLogout }) {
                 </div>
 
                 {initialLoading ? (
-                  <div className={`h-10 w-48 rounded-xl mt-2 animate-pulse ${subtleBg}`} />
+                  <div className={`h-10 w-44 rounded-xl mt-2 animate-pulse ${subtleBg}`} />
                 ) : (
-                  <div className="mt-1.5 text-[34px] font-extrabold tracking-tight tabular-nums leading-tight">
-                    {formatWon(view.todaySales)}
+                  <div className="mt-2 flex items-center gap-2.5">
+                    <span className="text-[36px] font-extrabold tracking-tight tabular-nums leading-none">
+                      {formatWon(view.todaySales)}
+                    </span>
+                    {view.isClosedToday && (
+                      <span className={`text-[11.5px] font-bold px-2.5 py-1 rounded-full ${subtleBg} ${mutedText}`}>
+                        정기휴무
+                      </span>
+                    )}
                   </div>
                 )}
 
-                {/* 전주 동요일 대비 */}
-                <div className="mt-2.5 flex items-center gap-2">
-                  {growth ? (
+                {/* 전주 동요일 대비 (실제 비교 데이터가 있을 때만 표시) */}
+                {growth && (
+                  <div className="mt-3">
                     <span
-                      className={`inline-flex items-center gap-1 text-[12.5px] font-bold px-2.5 py-1 rounded-lg ${
+                      className={`inline-flex items-center gap-1 text-[12px] font-bold px-2.5 py-1 rounded-lg ${
                         growth.isUp
                           ? darkMode
                             ? 'bg-[#00C471]/15 text-[#00D67B]'
@@ -1108,31 +1057,23 @@ function DashboardShell({ darkMode, onToggleTheme, onLogout }) {
                       )}
                       전주 동요일 대비 {growth.abs}% {growth.isUp ? '상승' : growth.isZero ? '동일' : '하락'}
                     </span>
-                  ) : (
-                    <span className={`text-[12.5px] ${mutedText}`}>
-                      전주 동요일 매출 {formatWon(view.prevWeekSales)}
-                    </span>
-                  )}
-                </div>
+                  </div>
+                )}
 
-                {/* 미결제 금액 & 예상 실매출액 분리 표기 */}
-                {showExpectedBox && (
+                {/* 미결제 금액 & 예상 실매출액 */}
+                {showExpectedBlock && (
                   <div className={`grid grid-cols-2 gap-3 mt-5 pt-4 border-t ${divider}`}>
-                    <div className={`rounded-2xl p-3.5 ${subtleBg}`}>
-                      <p className={`text-[12px] font-semibold ${mutedText}`}>
-                        {selectedStore === 'all' ? '갓잇 미결제 금액' : '미결제 금액'}
+                    <div>
+                      <p className={`text-[12px] font-medium ${mutedText}`}>
+                        {selectedStore === 'all' ? '갓잇 미결제' : '미결제 금액'}
                       </p>
-                      <p className="text-[18px] font-extrabold tabular-nums mt-1 text-[#F59E0B]">
+                      <p className="text-[19px] font-extrabold tabular-nums mt-0.5 text-[#F59E0B]">
                         +{formatWon(view.unpaidSales)}
                       </p>
                     </div>
-                    <div
-                      className={`rounded-2xl p-3.5 ${
-                        darkMode ? 'bg-[#3182F6]/15 border border-[#3182F6]/25' : 'bg-[#EBF3FF]'
-                      }`}
-                    >
+                    <div className={`pl-3 border-l ${divider}`}>
                       <p className="text-[12px] font-semibold text-[#3182F6]">예상 실매출액</p>
-                      <p className="text-[18px] font-extrabold tabular-nums mt-1 text-[#3182F6]">
+                      <p className="text-[19px] font-extrabold tabular-nums mt-0.5 text-[#3182F6]">
                         {formatWon(view.expectedSales)}
                       </p>
                     </div>
@@ -1140,22 +1081,21 @@ function DashboardShell({ darkMode, onToggleTheme, onLogout }) {
                 )}
               </section>
 
-              {/* 2. 지점별 실시간 현황 리스트 (전체 보기일 때) */}
+              {/* 2. 지점별 오늘 실매출 리스트 (전체 보기) */}
               {selectedStore === 'all' && (
                 <section className={`rounded-[24px] p-5 ${cardBg}`}>
-                  <div className="flex items-center justify-between mb-3.5">
-                    <h2 className="text-[15px] font-bold">지점별 오늘 매출</h2>
-                    <span className={`text-[12px] ${mutedText}`}>눌러서 상세 보기</span>
+                  <div className="flex items-center justify-between mb-3">
+                    <h2 className="text-[15px] font-bold">지점별 오늘 실매출</h2>
                   </div>
 
                   <div className={`divide-y ${divider}`}>
                     {storeList.map((store) => {
-                      const share =
-                        totalTodayAll > 0 ? Math.round((store.todaySales / totalTodayAll) * 100) : 0;
                       const isStoreGoteat = store.id === 'goteat_seolleung';
                       const expected = Number(
                         store.expectedSales || Number(store.todaySales || 0) + Number(store.unpaidSales || 0)
                       );
+                      const share =
+                        totalTodayAll > 0 ? Math.round((store.todaySales / totalTodayAll) * 100) : 0;
 
                       return (
                         <button
@@ -1172,11 +1112,9 @@ function DashboardShell({ darkMode, onToggleTheme, onLogout }) {
                                   }`}
                                 />
                                 <span className="text-[14.5px] font-bold truncate">{store.name}</span>
-                                {!store.connected && (
-                                  <span
-                                    className={`text-[10.5px] font-semibold px-1.5 py-0.5 rounded ${subtleBg} ${mutedText}`}
-                                  >
-                                    미연결
+                                {store.isClosedToday && (
+                                  <span className={`text-[10.5px] font-semibold px-1.5 py-0.5 rounded ${subtleBg} ${mutedText}`}>
+                                    휴무
                                   </span>
                                 )}
                               </div>
@@ -1195,12 +1133,10 @@ function DashboardShell({ darkMode, onToggleTheme, onLogout }) {
                             </div>
 
                             <div className="text-right shrink-0 flex items-center gap-1.5">
-                              <div>
-                                <p className="text-[15.5px] font-bold tabular-nums">
-                                  {formatWon(store.todaySales)}
-                                </p>
+                              <div className="tabular-nums">
+                                <p className="text-[15.5px] font-bold">{formatWon(store.todaySales)}</p>
                                 {isStoreGoteat && (
-                                  <p className="text-[11px] font-semibold text-[#3182F6] tabular-nums mt-0.5">
+                                  <p className="text-[11px] font-semibold text-[#3182F6] mt-0.5">
                                     예상 {formatWon(expected)}
                                   </p>
                                 )}
@@ -1209,15 +1145,13 @@ function DashboardShell({ darkMode, onToggleTheme, onLogout }) {
                             </div>
                           </div>
 
-                          {isStoreGoteat && (
-                            <div
-                              className={`mt-2.5 px-3 py-2 rounded-xl flex items-center justify-between text-[11.5px] tabular-nums ${subtleBg}`}
-                            >
-                              <span className={mutedText}>
-                                미결제 <strong className="text-[#F59E0B]">{formatWon(store.unpaidSales)}</strong>
+                          {isStoreGoteat && Number(store.unpaidSales) > 0 && (
+                            <div className={`mt-2.5 flex items-center justify-between text-[11.5px] tabular-nums ${mutedText}`}>
+                              <span>
+                                미결제 <strong className="text-[#F59E0B]">+{formatWon(store.unpaidSales)}</strong>
                               </span>
-                              <span className={mutedText}>
-                                예상 매출 <strong className="text-[#3182F6]">{formatWon(expected)}</strong>
+                              <span>
+                                예상 실매출 <strong className="text-[#3182F6]">{formatWon(expected)}</strong>
                               </span>
                             </div>
                           )}
@@ -1228,44 +1162,34 @@ function DashboardShell({ darkMode, onToggleTheme, onLogout }) {
                 </section>
               )}
 
-              {/* 3. 이번 달 누적 실매출액 + 월 누적 예상매출 카드 */}
+              {/* 3. 이번 달 누적 실매출액 + 월 예상 실매출액 */}
               <section className={`rounded-[24px] p-5 ${cardBg}`}>
                 <div className="flex items-center justify-between">
                   <span className={`text-[13px] font-semibold ${mutedText}`}>
-                    {currentMonthLabel} 누적 실매출액 ({view.name})
+                    {currentMonthLabel} 누적 실매출액
                   </span>
-                  <span className={`text-[11.5px] font-medium ${mutedText}`}>1일 ~ {dayOfMonth}일</span>
+                  <span className={`text-[11.5px] ${mutedText}`}>1일 ~ {dayOfMonth}일</span>
                 </div>
 
-                <div className="mt-1.5 text-[26px] font-extrabold tracking-tight tabular-nums">
+                <div className="mt-1.5 text-[28px] font-extrabold tracking-tight tabular-nums">
                   {formatWon(view.monthSales)}
                 </div>
 
-                {/* 실매출액 카드 내 월 누적 예상매출 분리 표기 */}
-                {showExpectedBox && (
-                  <div
-                    className={`mt-3.5 px-3.5 py-3 rounded-2xl flex items-center justify-between gap-2 ${
-                      darkMode ? 'bg-[#3182F6]/15 border border-[#3182F6]/25' : 'bg-[#EBF3FF]'
-                    }`}
-                  >
-                    <div>
-                      <p className="text-[12px] font-bold text-[#3182F6]">
-                        {currentMonthLabel} 누적 예상 실매출액
-                      </p>
-                      <p className={`text-[11px] mt-0.5 tabular-nums ${mutedText}`}>
-                        현재 실매출 + 미결제 {formatWon(view.unpaidSales)}
-                      </p>
-                    </div>
-                    <span className="text-[17px] font-extrabold text-[#3182F6] tabular-nums shrink-0">
+                {showExpectedBlock && (
+                  <div className={`mt-3.5 pt-3.5 border-t ${divider} flex items-center justify-between tabular-nums`}>
+                    <span className="text-[13px] font-semibold text-[#3182F6]">
+                      {currentMonthLabel} 누적 예상 실매출액
+                    </span>
+                    <span className="text-[16px] font-extrabold text-[#3182F6]">
                       {formatWon(view.monthExpectedSales)}
                     </span>
                   </div>
                 )}
 
-                <div className={`flex items-center justify-between mt-4 pt-3.5 border-t ${divider}`}>
+                <div className={`flex items-center justify-between mt-3.5 pt-3.5 border-t ${divider}`}>
                   <span className={`text-[12.5px] ${mutedText}`}>
-                    이번 달 일 평균 매출
-                    {view.activeDays > 0 ? ` (${view.activeDays}일 영업)` : ''}
+                    일 평균 실매출
+                    {view.activeDays > 0 ? ` (${view.activeDays}일)` : ''}
                   </span>
                   <span className="text-[15px] font-bold tabular-nums">
                     {formatWon(dailyAvgMonthSales)}
@@ -1273,20 +1197,14 @@ function DashboardShell({ darkMode, onToggleTheme, onLogout }) {
                 </div>
               </section>
 
-              {/* 4. 매장별 이번 달 일자별 매출 (그래프 / 표 스위치 + 요일 표시) */}
+              {/* 4. 매장별 이번 달 일매출 (그래프 ↔ 표 스위치) */}
               {selectedStore === 'all' ? (
                 <div className="space-y-3.5 pt-1">
-                  <div className="flex items-center justify-between px-1">
-                    <h2 className="text-[15px] font-bold">매장별 {currentMonthLabel} 일매출</h2>
-                    <span className={`text-[11.5px] ${mutedText}`}>그래프 · 표 전환</span>
-                  </div>
                   {storeList.map((store) => (
                     <DailySalesCard
                       key={store.id}
-                      storeName={store.name}
+                      store={store}
                       monthLabel={currentMonthLabel}
-                      dailySales={store.dailySales}
-                      isGoteat={store.id === 'goteat_seolleung'}
                       loadingDaily={dailyLoading}
                       darkMode={darkMode}
                       cardBg={cardBg}
@@ -1298,10 +1216,8 @@ function DashboardShell({ darkMode, onToggleTheme, onLogout }) {
                 </div>
               ) : (
                 <DailySalesCard
-                  storeName={view.name}
+                  store={view}
                   monthLabel={currentMonthLabel}
-                  dailySales={view.dailySales}
-                  isGoteat={isGoteat}
                   loadingDaily={dailyLoading}
                   darkMode={darkMode}
                   cardBg={cardBg}
@@ -1310,23 +1226,6 @@ function DashboardShell({ darkMode, onToggleTheme, onLogout }) {
                   divider={divider}
                 />
               )}
-
-              {/* 5. 연동 상태 요약 바 */}
-              <section className={`rounded-2xl px-4 py-3 flex items-center justify-between ${cardBg}`}>
-                <div className="flex items-center gap-2 text-[12.5px]">
-                  <CheckCircle2
-                    className={`w-4 h-4 ${view.connected ? 'text-[#00C471]' : 'text-[#F04452]'}`}
-                  />
-                  <span className={mutedText}>
-                    {selectedStore === 'all'
-                      ? `POS ${view.connectedCount}/3개 매장 정상 연동`
-                      : view.connected
-                      ? 'POS 실시간 연동 정상'
-                      : view.debugReason || 'POS 연동 대기 중'}
-                  </span>
-                </div>
-                <span className="text-[11px] font-semibold text-[#3182F6]">3초 자동갱신</span>
-              </section>
             </>
           )}
 
@@ -1334,10 +1233,12 @@ function DashboardShell({ darkMode, onToggleTheme, onLogout }) {
           {activeTab === 'compare' && (
             <>
               <section className={`rounded-[24px] p-5 ${cardBg}`}>
-                <h2 className="text-[16px] font-bold">오늘 지점별 실매출 비교</h2>
-                <p className={`text-[12.5px] mt-0.5 tabular-nums ${mutedText}`}>
-                  합계 {formatWon(totalTodayAll)}
-                </p>
+                <div className="flex items-baseline justify-between">
+                  <h2 className="text-[16px] font-bold">오늘 지점별 실매출</h2>
+                  <span className={`text-[13px] font-bold tabular-nums ${mutedText}`}>
+                    {formatWon(totalTodayAll)}
+                  </span>
+                </div>
 
                 <div className="space-y-4 mt-5">
                   {[...storeList]
@@ -1356,13 +1257,18 @@ function DashboardShell({ darkMode, onToggleTheme, onLogout }) {
                             <span className="font-bold flex items-center gap-1.5">
                               <span className="text-[#3182F6] tabular-nums">{idx + 1}</span>
                               {store.name}
+                              {store.isClosedToday && (
+                                <span className={`text-[10px] font-semibold px-1.5 py-0.5 rounded ${subtleBg} ${mutedText}`}>
+                                  휴무
+                                </span>
+                              )}
                             </span>
                             <span className="font-bold tabular-nums">
                               {formatWon(store.todaySales)}{' '}
                               <span className={`text-[12px] font-medium ${mutedText}`}>({pct}%)</span>
                             </span>
                           </div>
-                          <div className={`h-2.5 w-full rounded-full overflow-hidden ${subtleBg}`}>
+                          <div className={`h-2 w-full rounded-full overflow-hidden ${subtleBg}`}>
                             <div
                               style={{ width: `${pct}%` }}
                               className={`h-full rounded-full transition-all duration-500 ${
@@ -1374,11 +1280,9 @@ function DashboardShell({ darkMode, onToggleTheme, onLogout }) {
                               }`}
                             />
                           </div>
-                          {isStoreGoteat && (
-                            <div
-                              className={`flex items-center justify-between text-[11.5px] mt-1.5 tabular-nums ${mutedText}`}
-                            >
-                              <span>미결제 {formatWon(store.unpaidSales)}</span>
+                          {isStoreGoteat && Number(store.unpaidSales) > 0 && (
+                            <div className={`flex items-center justify-between text-[11.5px] mt-1.5 tabular-nums ${mutedText}`}>
+                              <span>미결제 +{formatWon(store.unpaidSales)}</span>
                               <span className="text-[#3182F6] font-semibold">예상 {formatWon(expected)}</span>
                             </div>
                           )}
@@ -1389,10 +1293,12 @@ function DashboardShell({ darkMode, onToggleTheme, onLogout }) {
               </section>
 
               <section className={`rounded-[24px] p-5 ${cardBg}`}>
-                <h2 className="text-[16px] font-bold">{currentMonthLabel} 누적 지점 비교</h2>
-                <p className={`text-[12.5px] mt-0.5 tabular-nums ${mutedText}`}>
-                  실매출 합계 {formatWon(totalMonthAll)}
-                </p>
+                <div className="flex items-baseline justify-between">
+                  <h2 className="text-[16px] font-bold">{currentMonthLabel} 누적 실매출</h2>
+                  <span className={`text-[13px] font-bold tabular-nums ${mutedText}`}>
+                    {formatWon(totalMonthAll)}
+                  </span>
+                </div>
 
                 <div className={`mt-4 divide-y ${divider}`}>
                   {[...storeList]
@@ -1424,14 +1330,12 @@ function DashboardShell({ darkMode, onToggleTheme, onLogout }) {
                               )}
                             </div>
                           </div>
-                          <div
-                            className={`flex items-center justify-between text-[12px] mt-1 tabular-nums ${mutedText}`}
-                          >
+                          <div className={`flex items-center justify-between text-[12px] mt-1 tabular-nums ${mutedText}`}>
                             <span>
                               일 평균 {formatWon(dailyAvg)}
                               {store.activeDays > 0 ? ` (${store.activeDays}일)` : ''}
                             </span>
-                            <span className="font-semibold text-[#3182F6]">비중 {pct}%</span>
+                            <span className="font-semibold text-[#3182F6]">{pct}%</span>
                           </div>
                         </div>
                       );
@@ -1440,65 +1344,18 @@ function DashboardShell({ darkMode, onToggleTheme, onLogout }) {
               </section>
             </>
           )}
-
-          {/* ================= TAB 3: CCTV ================= */}
-          {activeTab === 'cctv' && (
-            <section className="space-y-3">
-              {cctvList.map((cam) => (
-                <div key={cam.name} className={`rounded-[22px] p-5 ${cardBg}`}>
-                  <div className="flex items-center justify-between">
-                    <div className="flex items-center gap-3">
-                      <div
-                        className={`w-10 h-10 rounded-2xl flex items-center justify-center ${
-                          cam.url ? 'bg-[#3182F6]/10 text-[#3182F6]' : `${subtleBg} ${mutedText}`
-                        }`}
-                      >
-                        <Video className="w-5 h-5" />
-                      </div>
-                      <div>
-                        <h3 className="text-[15px] font-bold">{cam.name}</h3>
-                        <p className={`text-[12px] ${mutedText}`}>
-                          {cam.url ? '실시간 뷰어 연결 가능' : 'CCTV 주소 미등록'}
-                        </p>
-                      </div>
-                    </div>
-
-                    {cam.url ? (
-                      <a
-                        href={cam.url}
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        className="inline-flex items-center gap-1 bg-[#3182F6] hover:bg-[#1B64DA] text-white text-[13px] font-semibold px-3.5 py-2 rounded-xl active:scale-95 transition"
-                      >
-                        열기
-                        <ExternalLink className="w-3.5 h-3.5" />
-                      </a>
-                    ) : (
-                      <span className={`text-[12px] font-medium px-3 py-1.5 rounded-xl ${subtleBg} ${mutedText}`}>
-                        대기중
-                      </span>
-                    )}
-                  </div>
-                </div>
-              ))}
-              <p className={`text-[12px] text-center pt-2 ${mutedText}`}>
-                보안을 위해 CCTV 주소는 Vercel 환경변수에서 관리됩니다.
-              </p>
-            </section>
-          )}
         </main>
 
-        {/* 하단 고정 앱 탭바 */}
+        {/* 하단 2탭 미니멀 앱 네비게이션 (CCTV 제거) */}
         <nav
-          className={`fixed bottom-0 left-1/2 -translate-x-1/2 w-full max-w-[480px] z-40 border-t backdrop-blur-xl pb-safe ${
-            darkMode ? 'bg-[#141519]/90 border-white/[0.07]' : 'bg-white/92 border-black/[0.06]'
+          className={`fixed bottom-0 left-1/2 -translate-x-1/2 w-full max-w-[460px] z-40 border-t backdrop-blur-xl pb-safe ${
+            darkMode ? 'bg-[#121317]/90 border-white/[0.06]' : 'bg-white/92 border-black/[0.05]'
           }`}
         >
-          <div className="grid grid-cols-3 h-14">
+          <div className="grid grid-cols-2 h-14">
             {[
               { id: 'home', label: '매출', icon: Home },
               { id: 'compare', label: '지점 비교', icon: BarChart3 },
-              { id: 'cctv', label: 'CCTV', icon: Camera },
             ].map((item) => {
               const Icon = item.icon;
               const active = activeTab === item.id;
