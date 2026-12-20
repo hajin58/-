@@ -6,6 +6,56 @@ function getSigningSecret() {
   return process.env.SESSION_SECRET || process.env.ADMIN_PASSWORD || "dearspoon-fallback-secret";
 }
 
+function normalizeIp(raw) {
+  let ip = String(raw || "").trim().replace(/^["']|["']$/g, "");
+  if (!ip) return "";
+  if (ip.startsWith("::ffff:")) ip = ip.slice(7);
+  if (/^\d{1,3}(\.\d{1,3}){3}:\d+$/.test(ip)) {
+    ip = ip.split(":")[0];
+  }
+  return ip.toLowerCase();
+}
+
+function getAllowedIpSet() {
+  const raw = process.env.ALLOWED_IPS || "";
+  return new Set(
+    raw
+      .split(/[\s,;]+/)
+      .map(normalizeIp)
+      .filter(Boolean)
+  );
+}
+
+function getClientIpCandidates(req) {
+  const candidates = [];
+  const vercelFwd = req.headers["x-vercel-forwarded-for"];
+  const xFwd = req.headers["x-forwarded-for"];
+  const xReal = req.headers["x-real-ip"];
+  const remote = req.socket?.remoteAddress;
+
+  if (typeof vercelFwd === "string" && vercelFwd.trim()) {
+    candidates.push(vercelFwd.split(",")[0]);
+  }
+  if (typeof xReal === "string" && xReal.trim()) {
+    candidates.push(xReal);
+  }
+  if (typeof xFwd === "string" && xFwd.trim()) {
+    candidates.push(xFwd.split(",")[0]);
+  }
+  if (typeof remote === "string" && remote.trim()) {
+    candidates.push(remote);
+  }
+
+  return Array.from(new Set(candidates.map(normalizeIp).filter(Boolean)));
+}
+
+export function isAllowedRequestIp(req) {
+  const allowedSet = getAllowedIpSet();
+  if (allowedSet.size === 0) return false;
+  const candidates = getClientIpCandidates(req);
+  return candidates.some((ip) => allowedSet.has(ip));
+}
+
 function createSessionToken() {
   const payload = `${Date.now()}`;
   const sig = crypto.createHmac("sha256", getSigningSecret()).update(payload).digest("hex");
@@ -25,7 +75,8 @@ export function verifySessionCookie(req) {
   if (!payload || !sig) return false;
 
   const expected = crypto.createHmac("sha256", getSigningSecret()).update(payload).digest("hex");
-  return sig === expected;
+  if (sig.length !== expected.length) return false;
+  return crypto.timingSafeEqual(Buffer.from(sig), Buffer.from(expected));
 }
 
 function setAuthCookie(res, req) {
@@ -42,42 +93,72 @@ function setAuthCookie(res, req) {
   res.setHeader("Set-Cookie", parts.join("; "));
 }
 
-function clearAuthCookie(res) {
-  res.setHeader("Set-Cookie", `${COOKIE_NAME}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0`);
+function clearAuthCookie(res, req) {
+  const isHttps = req.headers["x-forwarded-proto"] === "https" || process.env.VERCEL === "1";
+  const parts = [
+    `${COOKIE_NAME}=`,
+    "Path=/",
+    "HttpOnly",
+    "SameSite=Lax",
+    "Max-Age=0",
+  ];
+  if (isHttps) parts.push("Secure");
+  res.setHeader("Set-Cookie", parts.join("; "));
 }
 
-function getClientIp(req) {
-  const forwarded = req.headers["x-forwarded-for"];
-  if (typeof forwarded === "string" && forwarded.length > 0) {
-    return forwarded.split(",")[0].trim();
+function safeEqual(a, b) {
+  const bufA = Buffer.from(String(a), "utf8");
+  const bufB = Buffer.from(String(b), "utf8");
+  if (bufA.length !== bufB.length) return false;
+  return crypto.timingSafeEqual(bufA, bufB);
+}
+
+function parseBody(req) {
+  if (!req.body) return {};
+  if (typeof req.body === "string") {
+    try {
+      return JSON.parse(req.body);
+    } catch {
+      return {};
+    }
   }
-  return req.headers["x-real-ip"] || req.socket?.remoteAddress || "";
+  return req.body;
 }
 
 export default async function handler(req, res) {
-  const adminPassword = process.env.ADMIN_PASSWORD || "";
-  const allowedIps = (process.env.ALLOWED_IPS || "")
-    .split(",")
-    .map((ip) => ip.trim())
-    .filter(Boolean);
+  res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate, proxy-revalidate");
+  res.setHeader("Pragma", "no-cache");
+
+  const adminPassword = String(process.env.ADMIN_PASSWORD || "").trim();
+  const isNumericPin = /^\d{4,8}$/.test(adminPassword);
 
   if (req.method === "GET") {
-    // 1. 이미 유효한 세션 쿠키가 있는 경우
-    if (verifySessionCookie(req)) {
-      return res.status(200).json({ authenticated: true, welcomeMessage: "" });
-    }
-
-    // 2. 등록된 사장님 IP에서 접속한 경우 자동 승인
-    const clientIp = getClientIp(req);
-    if (clientIp && allowedIps.includes(clientIp)) {
+    // 1. ALLOWED_IPS에 등록된 IP면 비밀번호 없이 즉시 자동 인증
+    if (isAllowedRequestIp(req)) {
       setAuthCookie(res, req);
       return res.status(200).json({
         authenticated: true,
+        byIp: true,
         welcomeMessage: "사장님 환영합니다.",
       });
     }
 
-    return res.status(200).json({ authenticated: false });
+    // 2. 타 IP: 이미 비밀번호 인증 완료된 유효 세션 쿠키가 있는 경우
+    if (verifySessionCookie(req)) {
+      return res.status(200).json({
+        authenticated: true,
+        byIp: false,
+        welcomeMessage: "사장님 환영합니다.",
+      });
+    }
+
+    // 3. 미인증 타 IP: 비밀번호 입력 화면 요구
+    return res.status(200).json({
+      authenticated: false,
+      byIp: false,
+      authMode: isNumericPin ? "pin" : "password",
+      pinLength: isNumericPin ? adminPassword.length : 6,
+    });
   }
 
   if (req.method === "POST") {
@@ -88,10 +169,16 @@ export default async function handler(req, res) {
       });
     }
 
-    const { password } = req.body || {};
-    if (String(password || "") === String(adminPassword)) {
+    const { password } = parseBody(req);
+    const input = String(password ?? "").trim();
+
+    if (input && safeEqual(input, adminPassword)) {
       setAuthCookie(res, req);
-      return res.status(200).json({ authenticated: true });
+      return res.status(200).json({
+        authenticated: true,
+        byIp: false,
+        welcomeMessage: "사장님 환영합니다.",
+      });
     }
 
     return res.status(401).json({
@@ -101,8 +188,12 @@ export default async function handler(req, res) {
   }
 
   if (req.method === "DELETE") {
-    clearAuthCookie(res);
-    return res.status(200).json({ authenticated: false });
+    clearAuthCookie(res, req);
+    return res.status(200).json({
+      authenticated: false,
+      authMode: isNumericPin ? "pin" : "password",
+      pinLength: isNumericPin ? adminPassword.length : 6,
+    });
   }
 
   return res.status(405).json({ error: "Method not allowed" });
