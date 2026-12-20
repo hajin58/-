@@ -212,7 +212,7 @@ export default async function handler(req, res) {
 
       unionSessionCache.set(uid, {
         cookies: cookieMap,
-        expiresAt: Date.now() + 20 * 60 * 1000, // 20분 세션 재사용
+        expiresAt: Date.now() + 20 * 60 * 1000,
       });
       return { ok: true, cookies: cookieMap };
     }
@@ -256,7 +256,6 @@ export default async function handler(req, res) {
 
       let todayRes = await fetchOneday(cookieMap, todayStr);
 
-      // 캐시된 세션이 만료된 경우 1회 재로그인 후 재조회
       if (!todayRes.ok) {
         unionSessionCache.delete(uid);
         const relogin = await loginUnion();
@@ -280,9 +279,9 @@ export default async function handler(req, res) {
 
       const todayParsed = parseUnionOnedaySales(todayRes.json);
 
-      // 전주 동요일 매출은 15분 캐시 (3초마다 중복 요청 방지)
+      // 전주 동요일 매출은 15분 캐시
       const prevKey = `${uid}:${prevWeekStr}`;
-      let prevCached = unionPrevWeekCache.get(prevKey);
+      const prevCached = unionPrevWeekCache.get(prevKey);
       let prevWeekSales = 0;
 
       if (prevCached && prevCached.expiresAt > Date.now()) {
@@ -312,42 +311,9 @@ export default async function handler(req, res) {
 
   /* =========================================================
      2) PnC Office 신규 API 연동 (갓잇 선릉점 - pncapi.kr)
+        - getRealTimeReport로 현재 매출(lngActAmt), 미결제(lngOrderAmt), 예상 매출(lngExpAmt) 실시간 조회
+        - MainDashBoard3로 월 누적 매출 및 전주 동요일 비교
   ========================================================= */
-  async function fetchPncUnpaidSales(authHeaders, session) {
-    // 🚧 미결제 테이블 주문 조회 API 주소/페이로드 확인 후 아래 함수에 바로 연결됩니다.
-    // 현재는 0원을 반환하며, URL 확인 시 즉시 실시간 미결제 금액을 합산합니다.
-    const unpaidPath = process.env.PNC_UNPAID_API_PATH || "";
-    if (!unpaidPath) return { amount: 0, linked: false };
-
-    try {
-      const res = await fetch(`${BASE_URL}/pncapi${unpaidPath}`, {
-        method: "POST",
-        headers: authHeaders,
-        body: JSON.stringify({
-          GROUP_CD: session.groupCd,
-          STORE_CD: session.storeCd,
-          SUBLEASE: session.subLease,
-          SEQUENCE: session.sequence,
-          LANGUAGE: session.language,
-        }),
-      });
-      const text = await res.text();
-      const json = unwrapJson(text);
-      const list = Array.isArray(json?.List) ? json.List : [];
-      const sum = list.reduce(
-        (acc, row) =>
-          acc +
-          parseNumber(
-            row?.lngTotAmt ?? row?.lngAmt ?? row?.lngOrderAmt ?? row?.amt ?? row?.TOT_AMT ?? 0
-          ),
-        0
-      );
-      return { amount: Math.round(sum), linked: true };
-    } catch (_) {
-      return { amount: 0, linked: false };
-    }
-  }
-
   async function fetchPncApiStore(storeName, userId, password) {
     const emptyResult = {
       connected: false,
@@ -404,35 +370,35 @@ export default async function handler(req, res) {
         subLease: String(sessionObj.lngSubLease ?? "2"),
         sequence: String(sessionObj.lngSequence || sessionObj.strUserID || ""),
         language: String(sessionObj.lngLanguage ?? "0"),
-        expiresAt: Date.now() + 30 * 60 * 1000, // 30분 토큰 재사용
+        expiresAt: Date.now() + 30 * 60 * 1000,
       };
 
       pncSessionCache.set(uid, session);
       return { ok: true, session };
     }
 
-    async function fetchTodayPnc(session) {
+    async function fetchRealtimeReport(session, todayStr) {
       const authHeaders = { ...pncHeaders, Authorization: `Bearer ${session.token}` };
-      const todayRes = await fetch(`${BASE_URL}/pncapi/SYSTEM/sysCom.asmx/getYesterdayClose`, {
+      const response = await fetch(`${BASE_URL}/pncapi/MISALES/SLS02_030RPT.asmx/getRealTimeReport`, {
         method: "POST",
         headers: authHeaders,
         body: JSON.stringify({
           GROUP_CD: session.groupCd,
           STORE_CD: session.storeCd,
-          SUBLEASE: session.subLease,
-          SEQUENCE: session.sequence,
-          LANGUAGE: session.language,
+          START_DATE: todayStr,
+          END_DATE: todayStr,
+          DAY_ON: 0,
         }),
       });
-      const text = await todayRes.text();
+      const text = await response.text();
       try {
         const json = unwrapJson(text);
         if (String(json?.RESULT_CD) !== "00") {
-          return { ok: false, json, status: todayRes.status };
+          return { ok: false, json, status: response.status };
         }
-        return { ok: true, json, status: todayRes.status };
+        return { ok: true, json, status: response.status };
       } catch (_) {
-        return { ok: false, json: null, status: todayRes.status };
+        return { ok: false, json: null, status: response.status };
       }
     }
 
@@ -444,33 +410,39 @@ export default async function handler(req, res) {
         session = login.session;
       }
 
-      let todayRes = await fetchTodayPnc(session);
+      const { dateStr: todayStr, dayNum } = getKstDateParts(0);
+      let rtRes = await fetchRealtimeReport(session, todayStr);
 
       // 토큰 만료 시 1회 자동 재로그인 후 재조회
-      if (!todayRes.ok) {
+      if (!rtRes.ok) {
         pncSessionCache.delete(uid);
         const relogin = await loginPnc();
         if (!relogin.ok) return { ...emptyResult, debugReason: relogin.reason };
         session = relogin.session;
-        todayRes = await fetchTodayPnc(session);
+        rtRes = await fetchRealtimeReport(session, todayStr);
       }
 
-      if (!todayRes.ok || !todayRes.json) {
-        return { ...emptyResult, debugReason: `PnC 매출 응답 오류 (HTTP ${todayRes.status})` };
+      if (!rtRes.ok || !rtRes.json) {
+        return { ...emptyResult, debugReason: `PnC 실시간 매출 조회 오류 (HTTP ${rtRes.status})` };
       }
 
+      // 현재 매출(lngActAmt), 미결제 금액(lngOrderAmt), 예상 실매출(lngExpAmt) 집계
+      const receiptList = Array.isArray(rtRes.json.RECEIPT) ? rtRes.json.RECEIPT : [];
+      const todaySales = Math.round(
+        receiptList.reduce((sum, row) => sum + parseNumber(row?.lngActAmt ?? row?.lngSalAmt), 0)
+      );
+      const unpaidSales = Math.round(
+        receiptList.reduce((sum, row) => sum + parseNumber(row?.lngOrderAmt), 0)
+      );
+      const rawExpected = Math.round(
+        receiptList.reduce((sum, row) => sum + parseNumber(row?.lngExpAmt), 0)
+      );
+      const expectedSales = rawExpected > 0 ? rawExpected : todaySales + unpaidSales;
+
+      // 월 누적 차트(MainDashBoard3)는 10분 캐시
       const authHeaders = { ...pncHeaders, Authorization: `Bearer ${session.token}` };
-      const list2 = Array.isArray(todayRes.json.List2) ? todayRes.json.List2 : [];
-      const salesRow = list2.find((row) => String(row?.strTitle || "").trim() === "매출");
-      const todaySales = Math.round(salesRow ? parseNumber(salesRow.currenMonth) : 0);
-      const lastClosedDate = String(todayRes.json?.List?.[0]?.dtmDate || "").trim();
-
-      // 미결제 금액 조회 + 월 누적 차트(10분 캐시) 조회
-      const { dateStr: todayStr, dayNum } = getKstDateParts(0);
       const monthKey = `${uid}:${todayStr}`;
       const monthCached = pncMonthCache.get(monthKey);
-
-      const unpaidPromise = fetchPncUnpaidSales(authHeaders, session);
       let cumByDay = monthCached && monthCached.expiresAt > Date.now() ? monthCached.cumByDay : null;
 
       if (!cumByDay) {
@@ -500,10 +472,6 @@ export default async function handler(req, res) {
         } catch (_) {}
       }
 
-      const unpaidResult = await unpaidPromise;
-      const unpaidSales = unpaidResult.amount;
-      const expectedSales = todaySales + unpaidSales;
-
       let monthSales = todaySales;
       let prevWeekSales = 0;
 
@@ -511,10 +479,11 @@ export default async function handler(req, res) {
         const cumYesterday = dayNum > 1 ? cumByDay.get(dayNum - 1) ?? 0 : 0;
         const cumToday = cumByDay.get(dayNum) ?? cumYesterday;
 
-        if (lastClosedDate === todayStr || cumToday > cumYesterday) {
-          monthSales = cumToday;
+        if (dayNum === 1) {
+          monthSales = Math.max(cumToday, todaySales);
         } else {
-          monthSales = cumYesterday + todaySales;
+          // 오늘 마감이 이미 반영되어 어제 누계보다 커진 경우 중복 합산 방지
+          monthSales = cumToday > cumYesterday ? cumToday : cumYesterday + todaySales;
         }
 
         if (dayNum > 7) {
@@ -529,7 +498,7 @@ export default async function handler(req, res) {
         connected: true,
         todaySales,
         unpaidSales,
-        unpaidLinked: unpaidResult.linked,
+        unpaidLinked: true,
         expectedSales,
         monthSales,
         prevWeekSales,
