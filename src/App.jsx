@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState, useEffect, useCallback, useRef } from 'react';
 import {
   Building2,
   RefreshCw,
@@ -19,6 +19,8 @@ import {
   Minus,
 } from 'lucide-react';
 
+const POLL_INTERVAL_MS = 3000;
+
 const INITIAL_STORES = {
   solsot_yeoksam: {
     name: '솔솥 역삼점',
@@ -26,10 +28,9 @@ const INITIAL_STORES = {
     brand: '솔솥',
     connected: false,
     todaySales: 0,
-    totalCount: 0,
-    avgPrice: 0,
+    unpaidSales: 0,
+    expectedSales: 0,
     monthSales: 0,
-    monthCount: 0,
     prevWeekSales: 0,
     debugReason: '',
   },
@@ -39,10 +40,9 @@ const INITIAL_STORES = {
     brand: '솔솥',
     connected: false,
     todaySales: 0,
-    totalCount: 0,
-    avgPrice: 0,
+    unpaidSales: 0,
+    expectedSales: 0,
     monthSales: 0,
-    monthCount: 0,
     prevWeekSales: 0,
     debugReason: '',
   },
@@ -52,10 +52,10 @@ const INITIAL_STORES = {
     brand: '갓잇',
     connected: false,
     todaySales: 0,
-    totalCount: 0,
-    avgPrice: 0,
+    unpaidSales: 0,
+    unpaidLinked: false,
+    expectedSales: 0,
     monthSales: 0,
-    monthCount: 0,
     prevWeekSales: 0,
     debugReason: '',
   },
@@ -196,7 +196,6 @@ function PinLoginScreen({ darkMode, onSuccess }) {
     setPin((prev) => prev.slice(0, -1));
   }, [submitting]);
 
-  // 데스크톱 키보드 입력도 함께 지원
   useEffect(() => {
     const onKeyDown = (e) => {
       if (e.key >= '0' && e.key <= '9') {
@@ -222,7 +221,6 @@ function PinLoginScreen({ darkMode, onSuccess }) {
         <h1 className="text-[22px] font-bold tracking-tight">디어스푼</h1>
         <p className={`text-[14px] mt-1.5 ${subText}`}>관리자 비밀번호 6자리를 눌러주세요</p>
 
-        {/* PIN 도트 6개 */}
         <div className="flex items-center gap-4 mt-8 mb-4">
           {[0, 1, 2, 3, 4, 5].map((idx) => {
             const filled = idx < pin.length;
@@ -247,7 +245,6 @@ function PinLoginScreen({ darkMode, onSuccess }) {
         </div>
       </div>
 
-      {/* 하단 숫자 키패드 */}
       <div className="w-full max-w-[340px] pb-safe">
         <div className="grid grid-cols-3 gap-y-2 gap-x-4 text-center select-none">
           {['1', '2', '3', '4', '5', '6', '7', '8', '9'].map((num) => (
@@ -295,42 +292,88 @@ function DashboardShell({ darkMode, onToggleTheme, onLogout }) {
   const [activeTab, setActiveTab] = useState('home'); // home | compare | cctv
   const [selectedStore, setSelectedStore] = useState('all'); // all | solsot_yeoksam | solsot_gfc | goteat_seolleung
   const [posData, setPosData] = useState(INITIAL_STORES);
-  const [loading, setLoading] = useState(true);
+  const [initialLoading, setInitialLoading] = useState(true);
+  const [manualSpinning, setManualSpinning] = useState(false);
   const [lastUpdated, setLastUpdated] = useState('');
 
-  const fetchPosData = useCallback(async () => {
-    setLoading(true);
-    try {
-      const res = await fetch('/api/pos-sync', { credentials: 'include' });
-      if (res.status === 401) {
-        onLogout();
-        return;
-      }
-      if (res.ok) {
-        const data = await res.json();
-        if (data.stores) {
-          setPosData((prev) => ({
-            solsot_yeoksam: { ...prev.solsot_yeoksam, ...data.stores.solsot_yeoksam },
-            solsot_gfc: { ...prev.solsot_gfc, ...data.stores.solsot_gfc },
-            goteat_seolleung: { ...prev.goteat_seolleung, ...data.stores.goteat_seolleung },
-          }));
-        }
-      }
-    } catch (err) {
-      console.error('POS 동기화 실패:', err);
-    } finally {
-      setLoading(false);
-      const now = new Date();
-      setLastUpdated(
-        `${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}`
-      );
-    }
-  }, [onLogout]);
+  const inFlightRef = useRef(false);
 
+  const fetchPosData = useCallback(
+    async ({ manual = false } = {}) => {
+      if (inFlightRef.current) return;
+      inFlightRef.current = true;
+      if (manual) setManualSpinning(true);
+
+      try {
+        const res = await fetch('/api/pos-sync', {
+          credentials: 'include',
+          cache: 'no-store',
+        });
+        if (res.status === 401) {
+          onLogout();
+          return;
+        }
+        if (res.ok) {
+          const data = await res.json();
+          if (data.stores) {
+            setPosData((prev) => ({
+              solsot_yeoksam: { ...prev.solsot_yeoksam, ...data.stores.solsot_yeoksam },
+              solsot_gfc: { ...prev.solsot_gfc, ...data.stores.solsot_gfc },
+              goteat_seolleung: { ...prev.goteat_seolleung, ...data.stores.goteat_seolleung },
+            }));
+          }
+        }
+      } catch (err) {
+        console.error('POS 동기화 실패:', err);
+      } finally {
+        inFlightRef.current = false;
+        setInitialLoading(false);
+        if (manual) setManualSpinning(false);
+        const now = new Date();
+        setLastUpdated(
+          `${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}:${String(
+            now.getSeconds()
+          ).padStart(2, '0')}`
+        );
+      }
+    },
+    [onLogout]
+  );
+
+  // 3초 주기 안전 폴링 (응답 완료 후 3초 대기 + 화면 비활성 시 자동 일시정지)
   useEffect(() => {
-    fetchPosData();
-    const timer = setInterval(fetchPosData, 300000);
-    return () => clearInterval(timer);
+    let cancelled = false;
+    let timerId = null;
+
+    const scheduleNext = () => {
+      if (cancelled) return;
+      clearTimeout(timerId);
+      timerId = setTimeout(runPoll, POLL_INTERVAL_MS);
+    };
+
+    const runPoll = async () => {
+      if (cancelled) return;
+      if (document.visibilityState === 'visible') {
+        await fetchPosData();
+      }
+      scheduleNext();
+    };
+
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === 'visible' && !cancelled) {
+        clearTimeout(timerId);
+        runPoll();
+      }
+    };
+
+    runPoll();
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+
+    return () => {
+      cancelled = true;
+      clearTimeout(timerId);
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
+    };
   }, [fetchPosData]);
 
   const storeList = [
@@ -342,15 +385,18 @@ function DashboardShell({ darkMode, onToggleTheme, onLogout }) {
   const getCurrentView = () => {
     if (selectedStore !== 'all') {
       const target = posData[selectedStore] || INITIAL_STORES.solsot_yeoksam;
+      const todaySales = Number(target.todaySales || 0);
+      const unpaidSales = Number(target.unpaidSales || 0);
+      const expectedSales = Number(target.expectedSales || todaySales + unpaidSales);
       return {
         id: selectedStore,
         name: target.name,
         connected: Boolean(target.connected),
-        todaySales: Number(target.todaySales || 0),
-        totalCount: Number(target.totalCount || 0),
-        avgPrice: Number(target.avgPrice || 0),
+        todaySales,
+        unpaidSales,
+        unpaidLinked: Boolean(target.unpaidLinked),
+        expectedSales,
         monthSales: Number(target.monthSales || 0),
-        monthCount: Number(target.monthCount || 0),
         prevWeekSales: Number(target.prevWeekSales || 0),
         debugReason: target.debugReason || '',
         connectedCount: target.connected ? 1 : 0,
@@ -358,12 +404,10 @@ function DashboardShell({ darkMode, onToggleTheme, onLogout }) {
     }
 
     const todaySales = storeList.reduce((acc, s) => acc + Number(s.todaySales || 0), 0);
-    const totalCount = storeList.reduce((acc, s) => acc + Number(s.totalCount || 0), 0);
     const monthSales = storeList.reduce((acc, s) => acc + Number(s.monthSales || 0), 0);
-    const monthCount = storeList.reduce((acc, s) => acc + Number(s.monthCount || 0), 0);
     const prevWeekSales = storeList.reduce((acc, s) => acc + Number(s.prevWeekSales || 0), 0);
     const connectedCount = storeList.filter((s) => s.connected).length;
-    const errorItem = storeList.find((s) => !s.connected && s.debugReason && s.id !== 'goteat_seolleung');
+    const errorItem = storeList.find((s) => !s.connected && s.debugReason);
 
     return {
       id: 'all',
@@ -371,21 +415,22 @@ function DashboardShell({ darkMode, onToggleTheme, onLogout }) {
       connected: connectedCount > 0,
       connectedCount,
       todaySales,
-      totalCount,
-      avgPrice: totalCount > 0 ? Math.round(todaySales / totalCount) : 0,
+      unpaidSales: 0,
+      unpaidLinked: false,
+      expectedSales: todaySales,
       monthSales,
-      monthCount,
       prevWeekSales,
       debugReason: errorItem ? `${errorItem.shortName}: ${errorItem.debugReason}` : '',
     };
   };
 
   const view = getCurrentView();
+  const isGoteat = selectedStore === 'goteat_seolleung';
+
   const now = new Date();
   const currentMonth = now.getMonth() + 1;
   const dayOfMonth = Math.max(1, now.getDate());
   const dailyAvgMonthSales = Math.round(view.monthSales / dayOfMonth);
-  const monthAvgPrice = view.monthCount > 0 ? Math.round(view.monthSales / view.monthCount) : 0;
 
   const growth = (() => {
     if (!view.prevWeekSales || view.prevWeekSales <= 0) return null;
@@ -397,7 +442,6 @@ function DashboardShell({ darkMode, onToggleTheme, onLogout }) {
     };
   })();
 
-  // 테마 클래스
   const pageBg = darkMode ? 'bg-[#0F1013] text-[#F2F4F6]' : 'bg-[#F2F4F6] text-[#191F28]';
   const cardBg = darkMode
     ? 'bg-[#18191D] border border-white/[0.06]'
@@ -417,7 +461,6 @@ function DashboardShell({ darkMode, onToggleTheme, onLogout }) {
 
   return (
     <div className={`min-h-[100dvh] ${pageBg} transition-colors duration-200`}>
-      {/* 모바일 앱 컨테이너 (PC에서도 깔끔하게 중앙 480px로 표시) */}
       <div className="max-w-[480px] mx-auto min-h-[100dvh] flex flex-col relative pb-24">
         {/* 상단 슬림 헤더 */}
         <header
@@ -445,24 +488,24 @@ function DashboardShell({ darkMode, onToggleTheme, onLogout }) {
                       view.connected ? 'bg-current animate-pulse' : 'bg-current'
                     }`}
                   />
-                  {view.connected ? '실시간' : '점검필요'}
+                  {view.connected ? 'LIVE 3초' : '점검필요'}
                 </span>
               </div>
-              <p className={`text-[12px] mt-0.5 ${mutedText}`}>
-                {getKoreanTodayLabel()} {lastUpdated ? `· ${lastUpdated} 기준` : ''}
+              <p className={`text-[12px] mt-0.5 tabular-nums ${mutedText}`}>
+                {getKoreanTodayLabel()} {lastUpdated ? `· ${lastUpdated}` : ''}
               </p>
             </div>
 
             <div className="flex items-center gap-1.5">
               <button
-                onClick={fetchPosData}
-                disabled={loading}
+                onClick={() => fetchPosData({ manual: true })}
+                disabled={manualSpinning}
                 aria-label="새로고침"
                 className={`w-9 h-9 rounded-full flex items-center justify-center transition active:scale-95 ${
                   darkMode ? 'bg-[#1E2026] text-slate-200' : 'bg-white text-[#333D4B] shadow-sm'
                 }`}
               >
-                <RefreshCw className={`w-4 h-4 ${loading ? 'animate-spin text-[#3182F6]' : ''}`} />
+                <RefreshCw className={`w-4 h-4 ${manualSpinning ? 'animate-spin text-[#3182F6]' : ''}`} />
               </button>
               <button
                 onClick={onToggleTheme}
@@ -485,7 +528,7 @@ function DashboardShell({ darkMode, onToggleTheme, onLogout }) {
             </div>
           </div>
 
-          {/* 매장 필터 칩 (홈 탭에서만 표시) */}
+          {/* 매장 필터 칩 */}
           {activeTab === 'home' && (
             <div className="flex gap-2 overflow-x-auto no-scrollbar mt-3.5 pb-0.5">
               {[
@@ -527,8 +570,8 @@ function DashboardShell({ darkMode, onToggleTheme, onLogout }) {
           {/* ================= TAB 1: 매출 홈 ================= */}
           {activeTab === 'home' && (
             <>
-              {/* 에러 알림 배너 (오류 발생 시에만 노출) */}
-              {!loading && view.debugReason && !view.connected && (
+              {/* 에러 알림 배너 */}
+              {!initialLoading && view.debugReason && !view.connected && (
                 <div
                   className={`rounded-2xl px-4 py-3.5 flex items-start justify-between gap-3 ${
                     darkMode
@@ -544,7 +587,7 @@ function DashboardShell({ darkMode, onToggleTheme, onLogout }) {
                     </div>
                   </div>
                   <button
-                    onClick={fetchPosData}
+                    onClick={() => fetchPosData({ manual: true })}
                     className="shrink-0 text-[12px] font-bold underline underline-offset-2 pt-0.5"
                   >
                     재시도
@@ -556,7 +599,7 @@ function DashboardShell({ darkMode, onToggleTheme, onLogout }) {
               <section className={`rounded-[24px] p-5 ${cardBg}`}>
                 <div className="flex items-center justify-between">
                   <span className={`text-[13px] font-semibold ${mutedText}`}>
-                    {view.name} 오늘 매출
+                    {isGoteat ? '갓잇 선릉점 현재 매출' : `${view.name} 오늘 매출`}
                   </span>
                   {selectedStore !== 'all' && (
                     <button
@@ -568,7 +611,7 @@ function DashboardShell({ darkMode, onToggleTheme, onLogout }) {
                   )}
                 </div>
 
-                {loading && view.todaySales === 0 ? (
+                {initialLoading ? (
                   <div className={`h-10 w-48 rounded-xl mt-2 animate-pulse ${subtleBg}`} />
                 ) : (
                   <div className="mt-1.5 text-[34px] font-extrabold tracking-tight tabular-nums leading-tight">
@@ -576,7 +619,7 @@ function DashboardShell({ darkMode, onToggleTheme, onLogout }) {
                   </div>
                 )}
 
-                {/* 전주 동요일 대비 증감 */}
+                {/* 전주 동요일 대비 */}
                 <div className="mt-2.5 flex items-center gap-2">
                   {growth ? (
                     <span
@@ -608,21 +651,30 @@ function DashboardShell({ darkMode, onToggleTheme, onLogout }) {
                   )}
                 </div>
 
-                {/* 하단 2분할 요약 (결제 건수 / 객단가) */}
-                <div className={`grid grid-cols-2 gap-3 mt-5 pt-4 border-t ${divider}`}>
-                  <div>
-                    <p className={`text-[12px] font-medium ${mutedText}`}>오늘 결제 건수</p>
-                    <p className="text-[19px] font-bold tabular-nums mt-0.5">
-                      {view.totalCount.toLocaleString('ko-KR')}건
-                    </p>
+                {/* 갓잇 선릉점 전용: 미결제 금액 & 예상 매출(미결제+현재) */}
+                {isGoteat && (
+                  <div className={`grid grid-cols-2 gap-3 mt-5 pt-4 border-t ${divider}`}>
+                    <div className={`rounded-2xl p-3.5 ${subtleBg}`}>
+                      <p className={`text-[12px] font-semibold ${mutedText}`}>미결제 금액</p>
+                      <p className="text-[18px] font-extrabold tabular-nums mt-1 text-[#F59E0B]">
+                        +{formatWon(view.unpaidSales)}
+                      </p>
+                      {!view.unpaidLinked && (
+                        <p className={`text-[10.5px] mt-0.5 ${mutedText}`}>미결제 API 연결 대기</p>
+                      )}
+                    </div>
+                    <div
+                      className={`rounded-2xl p-3.5 ${
+                        darkMode ? 'bg-[#3182F6]/15 border border-[#3182F6]/25' : 'bg-[#EBF3FF]'
+                      }`}
+                    >
+                      <p className="text-[12px] font-semibold text-[#3182F6]">예상 매출 (현재+미결제)</p>
+                      <p className="text-[18px] font-extrabold tabular-nums mt-1 text-[#3182F6]">
+                        {formatWon(view.expectedSales)}
+                      </p>
+                    </div>
                   </div>
-                  <div className={`pl-3 border-l ${divider}`}>
-                    <p className={`text-[12px] font-medium ${mutedText}`}>평균 객단가</p>
-                    <p className="text-[19px] font-bold tabular-nums mt-0.5">
-                      {formatWon(view.avgPrice)}
-                    </p>
-                  </div>
-                </div>
+                )}
               </section>
 
               {/* 2. 지점별 실시간 현황 리스트 (전체 보기일 때) */}
@@ -637,54 +689,76 @@ function DashboardShell({ darkMode, onToggleTheme, onLogout }) {
                     {storeList.map((store) => {
                       const share =
                         totalTodayAll > 0 ? Math.round((store.todaySales / totalTodayAll) * 100) : 0;
+                      const isStoreGoteat = store.id === 'goteat_seolleung';
+                      const expected = Number(
+                        store.expectedSales || Number(store.todaySales || 0) + Number(store.unpaidSales || 0)
+                      );
+
                       return (
                         <button
                           key={store.id}
                           onClick={() => setSelectedStore(store.id)}
-                          className="w-full py-3.5 first:pt-1 last:pb-1 text-left flex items-center justify-between gap-3 active:opacity-70 transition"
+                          className="w-full py-3.5 first:pt-1 last:pb-1 text-left active:opacity-70 transition"
                         >
-                          <div className="min-w-0 flex-1">
-                            <div className="flex items-center gap-2">
-                              <span
-                                className={`w-2 h-2 rounded-full shrink-0 ${
-                                  store.connected ? 'bg-[#00C471]' : 'bg-[#F04452]'
-                                }`}
-                              />
-                              <span className="text-[14.5px] font-bold truncate">{store.name}</span>
-                              {!store.connected && (
+                          <div className="flex items-center justify-between gap-3">
+                            <div className="min-w-0 flex-1">
+                              <div className="flex items-center gap-2">
                                 <span
-                                  className={`text-[10.5px] font-semibold px-1.5 py-0.5 rounded ${subtleBg} ${mutedText}`}
-                                >
-                                  {store.id === 'goteat_seolleung' ? '준비중' : '미연결'}
+                                  className={`w-2 h-2 rounded-full shrink-0 ${
+                                    store.connected ? 'bg-[#00C471]' : 'bg-[#F04452]'
+                                  }`}
+                                />
+                                <span className="text-[14.5px] font-bold truncate">{store.name}</span>
+                                {!store.connected && (
+                                  <span
+                                    className={`text-[10.5px] font-semibold px-1.5 py-0.5 rounded ${subtleBg} ${mutedText}`}
+                                  >
+                                    미연결
+                                  </span>
+                                )}
+                              </div>
+
+                              <div className="mt-2 flex items-center gap-2">
+                                <div className={`h-1.5 flex-1 rounded-full overflow-hidden ${subtleBg}`}>
+                                  <div
+                                    style={{ width: `${share}%` }}
+                                    className="h-full rounded-full bg-[#3182F6] transition-all duration-500"
+                                  />
+                                </div>
+                                <span className={`text-[11px] font-medium tabular-nums w-8 ${mutedText}`}>
+                                  {share}%
                                 </span>
-                              )}
+                              </div>
                             </div>
 
-                            {/* 점유율 미니 바 */}
-                            <div className="mt-2 flex items-center gap-2">
-                              <div className={`h-1.5 flex-1 rounded-full overflow-hidden ${subtleBg}`}>
-                                <div
-                                  style={{ width: `${share}%` }}
-                                  className="h-full rounded-full bg-[#3182F6] transition-all duration-500"
-                                />
+                            <div className="text-right shrink-0 flex items-center gap-1.5">
+                              <div>
+                                <p className="text-[15.5px] font-bold tabular-nums">
+                                  {formatWon(store.todaySales)}
+                                </p>
+                                {isStoreGoteat && (
+                                  <p className="text-[11px] font-semibold text-[#3182F6] tabular-nums mt-0.5">
+                                    예상 {formatWon(expected)}
+                                  </p>
+                                )}
                               </div>
-                              <span className={`text-[11px] font-medium tabular-nums w-8 ${mutedText}`}>
-                                {share}%
+                              <ChevronRight className={`w-4 h-4 ${mutedText}`} />
+                            </div>
+                          </div>
+
+                          {/* 전체 보기에서도 갓잇 선릉점 미결제/예상 매출 요약 표시 */}
+                          {isStoreGoteat && (
+                            <div
+                              className={`mt-2.5 px-3 py-2 rounded-xl flex items-center justify-between text-[11.5px] tabular-nums ${subtleBg}`}
+                            >
+                              <span className={mutedText}>
+                                미결제 <strong className="text-[#F59E0B]">{formatWon(store.unpaidSales)}</strong>
+                              </span>
+                              <span className={mutedText}>
+                                예상 매출 <strong className="text-[#3182F6]">{formatWon(expected)}</strong>
                               </span>
                             </div>
-                          </div>
-
-                          <div className="text-right shrink-0 flex items-center gap-1.5">
-                            <div>
-                              <p className="text-[15.5px] font-bold tabular-nums">
-                                {formatWon(store.todaySales)}
-                              </p>
-                              <p className={`text-[11.5px] tabular-nums ${mutedText}`}>
-                                {store.totalCount.toLocaleString('ko-KR')}건
-                              </p>
-                            </div>
-                            <ChevronRight className={`w-4 h-4 ${mutedText}`} />
-                          </div>
+                          )}
                         </button>
                       );
                     })}
@@ -692,7 +766,7 @@ function DashboardShell({ darkMode, onToggleTheme, onLogout }) {
                 </section>
               )}
 
-              {/* 3. 이번 달 누적 성과 카드 */}
+              {/* 3. 이번 달 누적 성과 카드 (누적 건수·객단가 제거) */}
               <section className={`rounded-[24px] p-5 ${cardBg}`}>
                 <div className="flex items-center justify-between">
                   <span className={`text-[13px] font-semibold ${mutedText}`}>
@@ -705,25 +779,11 @@ function DashboardShell({ darkMode, onToggleTheme, onLogout }) {
                   {formatWon(view.monthSales)}
                 </div>
 
-                <div className={`grid grid-cols-3 gap-2 mt-4 pt-4 border-t ${divider}`}>
-                  <div>
-                    <p className={`text-[11.5px] ${mutedText}`}>일 평균</p>
-                    <p className="text-[14px] font-bold tabular-nums mt-0.5">
-                      {formatWon(dailyAvgMonthSales)}
-                    </p>
-                  </div>
-                  <div>
-                    <p className={`text-[11.5px] ${mutedText}`}>누적 건수</p>
-                    <p className="text-[14px] font-bold tabular-nums mt-0.5">
-                      {view.monthCount.toLocaleString('ko-KR')}건
-                    </p>
-                  </div>
-                  <div>
-                    <p className={`text-[11.5px] ${mutedText}`}>월 객단가</p>
-                    <p className="text-[14px] font-bold tabular-nums mt-0.5">
-                      {formatWon(monthAvgPrice)}
-                    </p>
-                  </div>
+                <div className={`flex items-center justify-between mt-4 pt-3.5 border-t ${divider}`}>
+                  <span className={`text-[12.5px] ${mutedText}`}>이번 달 일 평균 매출</span>
+                  <span className="text-[15px] font-bold tabular-nums">
+                    {formatWon(dailyAvgMonthSales)}
+                  </span>
                 </div>
               </section>
 
@@ -735,23 +795,23 @@ function DashboardShell({ darkMode, onToggleTheme, onLogout }) {
                   />
                   <span className={mutedText}>
                     {selectedStore === 'all'
-                      ? `유니온포스 ${view.connectedCount}/3개 매장 자동 연동`
+                      ? `POS ${view.connectedCount}/3개 매장 정상 연동`
                       : view.connected
-                      ? '유니온포스 자동 세션 정상'
+                      ? 'POS 실시간 연동 정상'
                       : view.debugReason || 'POS 연동 대기 중'}
                   </span>
                 </div>
-                <span className={`text-[11px] ${mutedText}`}>5분 자동갱신</span>
+                <span className={`text-[11px] font-semibold text-[#3182F6]`}>3초 자동갱신</span>
               </section>
             </>
           )}
 
-          {/* ================= TAB 2: 지점 비교 ================= */}
+          {/* ================= TAB 2: 지점 비교 (누적 건수·객단가 제거) ================= */}
           {activeTab === 'compare' && (
             <>
               <section className={`rounded-[24px] p-5 ${cardBg}`}>
                 <h2 className="text-[16px] font-bold">오늘 지점별 매출 비교</h2>
-                <p className={`text-[12.5px] mt-0.5 ${mutedText}`}>
+                <p className={`text-[12.5px] mt-0.5 tabular-nums ${mutedText}`}>
                   합계 {formatWon(totalTodayAll)}
                 </p>
 
@@ -761,6 +821,11 @@ function DashboardShell({ darkMode, onToggleTheme, onLogout }) {
                     .map((store, idx) => {
                       const pct =
                         totalTodayAll > 0 ? ((store.todaySales / totalTodayAll) * 100).toFixed(1) : '0.0';
+                      const isStoreGoteat = store.id === 'goteat_seolleung';
+                      const expected = Number(
+                        store.expectedSales || Number(store.todaySales || 0) + Number(store.unpaidSales || 0)
+                      );
+
                       return (
                         <div key={store.id}>
                           <div className="flex items-center justify-between text-[13.5px] mb-1.5">
@@ -785,6 +850,12 @@ function DashboardShell({ darkMode, onToggleTheme, onLogout }) {
                               }`}
                             />
                           </div>
+                          {isStoreGoteat && (
+                            <div className={`flex items-center justify-between text-[11.5px] mt-1.5 tabular-nums ${mutedText}`}>
+                              <span>미결제 {formatWon(store.unpaidSales)}</span>
+                              <span className="text-[#3182F6] font-semibold">예상 {formatWon(expected)}</span>
+                            </div>
+                          )}
                         </div>
                       );
                     })}
@@ -793,7 +864,7 @@ function DashboardShell({ darkMode, onToggleTheme, onLogout }) {
 
               <section className={`rounded-[24px] p-5 ${cardBg}`}>
                 <h2 className="text-[16px] font-bold">{currentMonth}월 누적 지점 비교</h2>
-                <p className={`text-[12.5px] mt-0.5 ${mutedText}`}>
+                <p className={`text-[12.5px] mt-0.5 tabular-nums ${mutedText}`}>
                   합계 {formatWon(totalMonthAll)}
                 </p>
 
@@ -801,9 +872,9 @@ function DashboardShell({ darkMode, onToggleTheme, onLogout }) {
                   {[...storeList]
                     .sort((a, b) => b.monthSales - a.monthSales)
                     .map((store) => {
-                      const avg = store.monthCount > 0 ? Math.round(store.monthSales / store.monthCount) : 0;
                       const pct =
                         totalMonthAll > 0 ? ((store.monthSales / totalMonthAll) * 100).toFixed(1) : '0.0';
+                      const dailyAvg = Math.round(Number(store.monthSales || 0) / dayOfMonth);
                       return (
                         <div key={store.id} className="py-3.5 first:pt-1 last:pb-1">
                           <div className="flex items-center justify-between">
@@ -812,11 +883,9 @@ function DashboardShell({ darkMode, onToggleTheme, onLogout }) {
                               {formatWon(store.monthSales)}
                             </span>
                           </div>
-                          <div className={`flex items-center justify-between text-[12px] mt-1 ${mutedText}`}>
-                            <span>
-                              누적 {store.monthCount.toLocaleString('ko-KR')}건 · 객단가 {formatWon(avg)}
-                            </span>
-                            <span className="font-semibold text-[#3182F6] tabular-nums">비중 {pct}%</span>
+                          <div className={`flex items-center justify-between text-[12px] mt-1 tabular-nums ${mutedText}`}>
+                            <span>일 평균 {formatWon(dailyAvg)}</span>
+                            <span className="font-semibold text-[#3182F6]">비중 {pct}%</span>
                           </div>
                         </div>
                       );
@@ -835,9 +904,7 @@ function DashboardShell({ darkMode, onToggleTheme, onLogout }) {
                     <div className="flex items-center gap-3">
                       <div
                         className={`w-10 h-10 rounded-2xl flex items-center justify-center ${
-                          cam.url
-                            ? 'bg-[#3182F6]/10 text-[#3182F6]'
-                            : `${subtleBg} ${mutedText}`
+                          cam.url ? 'bg-[#3182F6]/10 text-[#3182F6]' : `${subtleBg} ${mutedText}`
                         }`}
                       >
                         <Video className="w-5 h-5" />
@@ -878,9 +945,7 @@ function DashboardShell({ darkMode, onToggleTheme, onLogout }) {
         {/* 하단 고정 앱 탭바 */}
         <nav
           className={`fixed bottom-0 left-1/2 -translate-x-1/2 w-full max-w-[480px] z-40 border-t backdrop-blur-xl pb-safe ${
-            darkMode
-              ? 'bg-[#141519]/90 border-white/[0.07]'
-              : 'bg-white/92 border-black/[0.06]'
+            darkMode ? 'bg-[#141519]/90 border-white/[0.07]' : 'bg-white/92 border-black/[0.06]'
           }`}
         >
           <div className="grid grid-cols-3 h-14">
@@ -896,11 +961,7 @@ function DashboardShell({ darkMode, onToggleTheme, onLogout }) {
                   key={item.id}
                   onClick={() => setActiveTab(item.id)}
                   className={`flex flex-col items-center justify-center gap-1 transition-colors ${
-                    active
-                      ? darkMode
-                        ? 'text-white'
-                        : 'text-[#191F28]'
-                      : mutedText
+                    active ? (darkMode ? 'text-white' : 'text-[#191F28]') : mutedText
                   }`}
                 >
                   <Icon className={`w-5 h-5 ${active ? 'stroke-[2.4]' : 'stroke-[1.8]'}`} />
