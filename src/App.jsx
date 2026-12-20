@@ -15,7 +15,6 @@ const WEEKDAY_ORDER = [
   { idx: 4, label: '목' }, { idx: 5, label: '금' }, { idx: 6, label: '토' }, { idx: 0, label: '일' },
 ];
 
-/* 6종 프리미엄 테마 */
 const THEMES = {
   obsidian: {
     id: 'obsidian', label: '옵시디언', desc: '블랙 · 골드', isDark: true, meta: '#07080B',
@@ -130,6 +129,18 @@ const INITIAL_STORES = {
   goteat_seolleung: makeInitStore('goteat_seolleung', []),
 };
 
+const TOKEN_KEY = 'dearspoon_token';
+const readSavedToken = () => {
+  try { return sessionStorage.getItem(TOKEN_KEY) || ''; } catch { return ''; }
+};
+const saveToken = (t) => {
+  try { if (t) sessionStorage.setItem(TOKEN_KEY, t); else sessionStorage.removeItem(TOKEN_KEY); } catch (_) {}
+};
+const buildAuthHeaders = (memToken) => {
+  const t = memToken || readSavedToken();
+  return t ? { 'X-Session-Token': t } : {};
+};
+
 const getKstNow = () => {
   const n = new Date();
   return new Date(n.getTime() + n.getTimezoneOffset() * 60000 + 9 * 3600000);
@@ -205,7 +216,6 @@ function GlobalStyles() {
   );
 }
 
-/* 테마 6종 드롭다운 */
 function ThemePicker({ themeId, onChange, theme }) {
   const [open, setOpen] = useState(false);
   const ref = useRef(null);
@@ -218,15 +228,10 @@ function ThemePicker({ themeId, onChange, theme }) {
   return (
     <div ref={ref} className="relative">
       <button
-        type="button"
-        onClick={() => setOpen((v) => !v)}
-        aria-label="테마 선택"
+        type="button" onClick={() => setOpen((v) => !v)} aria-label="테마 선택"
         className={`h-9 px-2.5 sm:px-3 rounded-xl flex items-center gap-2 text-[12px] font-bold border transition active:scale-95 ${theme.btn}`}
       >
-        <span
-          className="w-3.5 h-3.5 rounded-full border border-white/25 shrink-0"
-          style={{ background: `linear-gradient(135deg, ${theme.swBg} 45%, ${theme.swAc} 55%)` }}
-        />
+        <span className="w-3.5 h-3.5 rounded-full border border-white/25 shrink-0" style={{ background: `linear-gradient(135deg, ${theme.swBg} 45%, ${theme.swAc} 55%)` }} />
         <span className="hidden sm:inline">{theme.label}</span>
         <Palette className="w-3.5 h-3.5 opacity-75 sm:hidden" />
       </button>
@@ -242,19 +247,14 @@ function ThemePicker({ themeId, onChange, theme }) {
               const active = t.id === themeId;
               return (
                 <button
-                  key={t.id}
-                  type="button"
-                  onClick={() => { onChange(t.id); setOpen(false); }}
+                  key={t.id} type="button" onClick={() => { onChange(t.id); setOpen(false); }}
                   className={`flex items-center gap-2 p-2.5 rounded-2xl border text-left transition active:scale-95 ${
                     active
                       ? theme.isDark ? 'bg-white/[0.12] border-white/30' : 'bg-slate-900/[0.06] border-slate-900/25'
                       : theme.isDark ? 'bg-white/[0.02] border-white/[0.06] hover:bg-white/[0.07]' : 'bg-slate-50 border-slate-200/70 hover:bg-slate-100'
                   }`}
                 >
-                  <span
-                    className="w-6 h-6 rounded-xl border border-black/15 shrink-0 flex items-center justify-center"
-                    style={{ background: `linear-gradient(135deg, ${t.swBg} 48%, ${t.swAc} 52%)` }}
-                  >
+                  <span className="w-6 h-6 rounded-xl border border-black/15 shrink-0 flex items-center justify-center" style={{ background: `linear-gradient(135deg, ${t.swBg} 48%, ${t.swAc} 52%)` }}>
                     {active && <Check className="w-3.5 h-3.5 text-white drop-shadow" />}
                   </span>
                   <div className="min-w-0 leading-tight">
@@ -271,7 +271,6 @@ function ThemePicker({ themeId, onChange, theme }) {
   );
 }
 
-/* Recharts 공통 툴팁 & X축 요일 눈금 */
 function ChartTip({ active, payload, label, theme, monthLabel }) {
   if (!active || !payload?.length) return null;
   const row = payload[0]?.payload || {};
@@ -307,22 +306,16 @@ function DayTick({ x, y, payload, data, theme, accent }) {
   const wColor = wIdx === 0 ? '#FB7185' : wIdx === 6 ? '#38BDF8' : theme.axSub;
   return (
     <g transform={`translate(${x},${y})`}>
-      <text x={0} y={12} textAnchor="middle" fill={item?.isToday ? accent : theme.ax} fontSize={10.5} fontWeight={item?.isToday ? 800 : 600}>
-        {payload.value}
-      </text>
-      <text x={0} y={24} textAnchor="middle" fill={wColor} fontSize={9.5} fontWeight={700}>
-        {item?.weekday || ''}
-      </text>
+      <text x={0} y={12} textAnchor="middle" fill={item?.isToday ? accent : theme.ax} fontSize={10.5} fontWeight={item?.isToday ? 800 : 600}>{payload.value}</text>
+      <text x={0} y={24} textAnchor="middle" fill={wColor} fontSize={9.5} fontWeight={700}>{item?.weekday || ''}</text>
     </g>
   );
 }
 
-/* =========================
-   메인 App 엔트리
-========================= */
 export default function App() {
   const [authed, setAuthed] = useState(false);
   const [byIp, setByIp] = useState(false);
+  const [sessionToken, setSessionToken] = useState(() => readSavedToken());
   const [authMeta, setAuthMeta] = useState({ authMode: 'pin', pinLength: 6 });
   const [welcomeMsg, setWelcomeMsg] = useState('');
   const [checking, setChecking] = useState(true);
@@ -344,14 +337,24 @@ export default function App() {
   useEffect(() => {
     (async () => {
       try {
-        const res = await fetch('/api/auth', { credentials: 'include', cache: 'no-store' });
+        const res = await fetch('/api/auth', {
+          credentials: 'include',
+          cache: 'no-store',
+          headers: buildAuthHeaders(readSavedToken()),
+        });
         if (res.ok) {
           const data = await res.json();
           if (data.authenticated) {
             setAuthed(true);
             setByIp(Boolean(data.byIp));
+            if (data.byIp) {
+              saveToken('');
+              setSessionToken('');
+            }
             if (data.welcomeMessage) setWelcomeMsg(data.welcomeMessage);
           } else {
+            saveToken('');
+            setSessionToken('');
             setAuthMeta({ authMode: data.authMode || 'pin', pinLength: Number(data.pinLength || 6) });
           }
         }
@@ -360,6 +363,8 @@ export default function App() {
   }, []);
 
   const handleLogout = async () => {
+    saveToken('');
+    setSessionToken('');
     try {
       const res = await fetch('/api/auth', { method: 'DELETE', credentials: 'include', cache: 'no-store' });
       if (res.ok) {
@@ -383,21 +388,26 @@ export default function App() {
       ) : !authed ? (
         <LoginScreen
           theme={theme} themeId={themeId} onTheme={setThemeId} authMeta={authMeta}
-          onSuccess={(m) => { setWelcomeMsg(m || '사장님 환영합니다.'); setByIp(false); setAuthed(true); }}
+          onSuccess={(m, token) => {
+            if (token) {
+              saveToken(token);
+              setSessionToken(token);
+            }
+            setWelcomeMsg(m || '사장님 환영합니다.');
+            setByIp(false);
+            setAuthed(true);
+          }}
         />
       ) : (
         <DashboardShell
           theme={theme} themeId={themeId} onTheme={setThemeId}
-          onLogout={handleLogout} welcomeMsg={welcomeMsg} byIp={byIp}
+          onLogout={handleLogout} welcomeMsg={welcomeMsg} byIp={byIp} sessionToken={sessionToken}
         />
       )}
     </div>
   );
 }
 
-/* =========================
-   로그인 화면 (타 IP ADMIN_PASSWORD 인증)
-========================= */
 function LoginScreen({ theme, themeId, onTheme, authMeta, onSuccess }) {
   const isPin = authMeta?.authMode !== 'password';
   const pinLen = Math.max(4, Math.min(8, Number(authMeta?.pinLength || 6)));
@@ -417,7 +427,7 @@ function LoginScreen({ theme, themeId, onTheme, authMeta, onSuccess }) {
         credentials: 'include', body: JSON.stringify({ password: code }),
       });
       const data = await res.json();
-      if (res.ok && data.authenticated) onSuccess(data.welcomeMessage);
+      if (res.ok && data.authenticated) onSuccess(data.welcomeMessage, data.token);
       else { setErr(data.error || '비밀번호가 올바르지 않습니다'); setShake((k) => k + 1); setPin(''); setPwd(''); }
     } catch { setErr('서버에 연결할 수 없습니다'); setShake((k) => k + 1); setPin(''); }
     finally { setBusy(false); }
@@ -513,11 +523,7 @@ function LoginScreen({ theme, themeId, onTheme, authMeta, onSuccess }) {
                   ))}
                 </div>
               ) : (
-                <form
-                  key={shake}
-                  onSubmit={(e) => { e.preventDefault(); submit(pwd); }}
-                  className={`w-full mt-6 space-y-3 ${shake ? 'ds-shake' : ''}`}
-                >
+                <form key={shake} onSubmit={(e) => { e.preventDefault(); submit(pwd); }} className={`w-full mt-6 space-y-3 ${shake ? 'ds-shake' : ''}`}>
                   <div className="relative">
                     <input
                       type={show ? 'text' : 'password'} value={pwd} onChange={(e) => setPwd(e.target.value)}
@@ -545,9 +551,7 @@ function LoginScreen({ theme, themeId, onTheme, authMeta, onSuccess }) {
             {isPin && (
               <div className="grid grid-cols-3 gap-2.5 mt-3 select-none">
                 {['1', '2', '3', '4', '5', '6', '7', '8', '9'].map((n) => (
-                  <button key={n} type="button" onClick={() => onDigit(n)} className={`h-14 rounded-2xl text-[22px] font-bold tabular-nums transition active:scale-95 ${theme.sub} ${theme.subHov}`}>
-                    {n}
-                  </button>
+                  <button key={n} type="button" onClick={() => onDigit(n)} className={`h-14 rounded-2xl text-[22px] font-bold tabular-nums transition active:scale-95 ${theme.sub} ${theme.subHov}`}>{n}</button>
                 ))}
                 <button type="button" onClick={() => setPin('')} className={`h-14 rounded-2xl text-[13px] font-semibold transition active:scale-95 ${theme.muted} ${theme.subHov}`}>초기화</button>
                 <button type="button" onClick={() => onDigit('0')} className={`h-14 rounded-2xl text-[22px] font-bold tabular-nums transition active:scale-95 ${theme.sub} ${theme.subHov}`}>0</button>
@@ -567,9 +571,6 @@ function LoginScreen({ theme, themeId, onTheme, authMeta, onSuccess }) {
   );
 }
 
-/* =========================
-   상단 웰컴 마스트헤드 배너
-========================= */
 function WelcomeBanner({ storeList, theme, welcomeMsg, byIp, lastUpdated, loading, onRefresh }) {
   const [kst, setKst] = useState(() => getKstNow());
   useEffect(() => {
@@ -596,11 +597,8 @@ function WelcomeBanner({ storeList, theme, welcomeMsg, byIp, lastUpdated, loadin
             )}
             <span className={`text-[12px] font-semibold ${theme.muted}`}>{fmtDate(kst)}</span>
           </div>
-
           <h2 className="text-[26px] sm:text-[32px] font-black tracking-tight leading-tight">
-            <span className={`ds-shimmer bg-gradient-to-r bg-clip-text text-transparent ${theme.titleGrad}`}>
-              사장님, 환영합니다
-            </span>
+            <span className={`ds-shimmer bg-gradient-to-r bg-clip-text text-transparent ${theme.titleGrad}`}>사장님, 환영합니다</span>
             <span className="ml-2 inline-block align-middle text-[22px]">✨</span>
           </h2>
           <p className={`text-[13px] font-medium ${theme.muted}`}>
@@ -640,9 +638,6 @@ function WelcomeBanner({ storeList, theme, welcomeMsg, byIp, lastUpdated, loadin
   );
 }
 
-/* =========================
-   매장별 월간 일매출 카드 (그래프 ↔ 표 스위치, 요일 표시, 비고 없음)
-========================= */
 function DailySalesCard({ store, monthLabel, loading, theme, defaultExpanded = false }) {
   const [mode, setMode] = useState('chart');
   const [expanded, setExpanded] = useState(defaultExpanded);
@@ -654,8 +649,7 @@ function DailySalesCard({ store, monthLabel, loading, theme, defaultExpanded = f
   const weekdayAvgs = WEEKDAY_ORDER.map(({ idx, label }) => {
     const isClosed = closed.includes(idx);
     const m = list.filter((it) => it.weekdayIndex === idx && Number(it.sales) > 0);
-    const avg = m.length ? Math.round(m.reduce((a, c) => a + Number(c.sales), 0) / m.length) : 0;
-    return { idx, label, avg, isClosed };
+    return { idx, label, avg: m.length ? Math.round(m.reduce((a, c) => a + Number(c.sales), 0) / m.length) : 0, isClosed };
   });
 
   const bestDay = useMemo(() => list.reduce((b, c) => (Number(c.sales || 0) > Number(b?.sales || 0) ? c : b), null), [list]);
@@ -682,10 +676,7 @@ function DailySalesCard({ store, monthLabel, loading, theme, defaultExpanded = f
         </div>
 
         <div className={`inline-flex p-1 rounded-xl shrink-0 ${theme.sub}`}>
-          {[
-            { id: 'chart', label: '그래프', Icon: BarChart3 },
-            { id: 'table', label: '표', Icon: List },
-          ].map(({ id, label, Icon }) => (
+          {[{ id: 'chart', label: '그래프', Icon: BarChart3 }, { id: 'table', label: '표', Icon: List }].map(({ id, label, Icon }) => (
             <button key={id} type="button" onClick={() => setMode(id)} className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-[12px] font-bold transition ${mode === id ? theme.navOn : theme.muted}`}>
               <Icon className="w-3.5 h-3.5" /> {label}
             </button>
@@ -697,9 +688,7 @@ function DailySalesCard({ store, monthLabel, loading, theme, defaultExpanded = f
         {weekdayAvgs.map((w) => (
           <div key={w.idx} className={`rounded-xl py-2 px-1 text-center ${theme.sub}`}>
             <p className={`text-[11px] font-extrabold ${w.idx === 0 ? 'text-rose-400' : w.idx === 6 ? 'text-sky-400' : theme.muted}`}>{w.label}</p>
-            <p className={`text-[11px] font-bold tabular-nums mt-0.5 truncate ${w.isClosed ? theme.muted : ''}`}>
-              {w.isClosed ? '휴무' : fmtMan(w.avg)}
-            </p>
+            <p className={`text-[11px] font-bold tabular-nums mt-0.5 truncate ${w.isClosed ? theme.muted : ''}`}>{w.isClosed ? '휴무' : fmtMan(w.avg)}</p>
           </div>
         ))}
       </div>
@@ -747,9 +736,7 @@ function DailySalesCard({ store, monthLabel, loading, theme, defaultExpanded = f
                     {it.isToday && <span className="text-[10px] font-extrabold px-1.5 py-0.5 rounded-md text-white" style={{ backgroundColor: meta.color }}>오늘</span>}
                   </div>
                   <div className="text-right tabular-nums">
-                    <p className={`text-[14.5px] font-extrabold ${s === 0 ? theme.muted : ''}`}>
-                      {isClosed ? '정기휴무' : s > 0 ? fmtWon(s) : '0원'}
-                    </p>
+                    <p className={`text-[14.5px] font-extrabold ${s === 0 ? theme.muted : ''}`}>{isClosed ? '정기휴무' : s > 0 ? fmtWon(s) : '0원'}</p>
                     {isGoteat && it.isToday && u > 0 && <p className="text-[11px] font-bold text-sky-400 mt-0.5">예상 {fmtWon(it.expectedSales || s + u)}</p>}
                   </div>
                 </div>
@@ -767,10 +754,7 @@ function DailySalesCard({ store, monthLabel, loading, theme, defaultExpanded = f
   );
 }
 
-/* =========================
-   메인 반응형 웹 대시보드 (수동 새로고침 전용)
-========================= */
-function DashboardShell({ theme, themeId, onTheme, onLogout, welcomeMsg, byIp }) {
+function DashboardShell({ theme, themeId, onTheme, onLogout, welcomeMsg, byIp, sessionToken }) {
   const [tab, setTab] = useState('overview');
   const [selected, setSelected] = useState('all');
   const [shareMode, setShareMode] = useState('today');
@@ -787,7 +771,11 @@ function DashboardShell({ theme, themeId, onTheme, onLogout, welcomeMsg, byIp })
     setLoading(true);
     try {
       const url = forceRefresh ? '/api/pos-sync?daily=1&refresh=1' : '/api/pos-sync?daily=1';
-      const res = await fetch(url, { credentials: 'include', cache: 'no-store' });
+      const res = await fetch(url, {
+        credentials: 'include',
+        cache: 'no-store',
+        headers: buildAuthHeaders(sessionToken),
+      });
       if (res.status === 401) { onLogout(); return; }
       if (res.ok) {
         const data = await res.json();
@@ -804,7 +792,7 @@ function DashboardShell({ theme, themeId, onTheme, onLogout, welcomeMsg, byIp })
       setLoading(false);
       setLastUpdated(fmtClock(getKstNow()));
     }
-  }, [onLogout]);
+  }, [onLogout, sessionToken]);
 
   useEffect(() => { fetchPos(false); }, [fetchPos]);
 
@@ -887,7 +875,6 @@ function DashboardShell({ theme, themeId, onTheme, onLogout, welcomeMsg, byIp })
         <div className="absolute bottom-0 right-0 w-[480px] h-[360px] rounded-full blur-[140px]" style={{ background: theme.g2 }} />
       </div>
 
-      {/* 상단 웹 헤더 */}
       <header className={`sticky top-0 z-40 border-b backdrop-blur-2xl transition-colors duration-300 ${theme.header}`}>
         <div className="max-w-[1320px] mx-auto px-4 sm:px-6 lg:px-8 h-16 flex items-center justify-between gap-3">
           <div className="flex items-center gap-3 shrink-0">
@@ -926,7 +913,6 @@ function DashboardShell({ theme, themeId, onTheme, onLogout, welcomeMsg, byIp })
         </div>
       </header>
 
-      {/* 메인 콘텐츠 */}
       <main className="relative z-10 max-w-[1320px] mx-auto px-4 sm:px-6 lg:px-8 pt-5 pb-28 md:pb-14 space-y-5">
         <WelcomeBanner
           storeList={storeList} theme={theme} welcomeMsg={welcomeMsg} byIp={byIp}
@@ -957,11 +943,9 @@ function DashboardShell({ theme, themeId, onTheme, onLogout, welcomeMsg, byIp })
           </div>
         )}
 
-        {/* ================= TAB 1: 종합 현황 ================= */}
         {tab === 'overview' && (
           <div className="space-y-5 ds-up">
             <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 sm:gap-5">
-              {/* 오늘 실매출 히어로 */}
               <section className={`lg:col-span-7 relative overflow-hidden rounded-[28px] p-6 sm:p-8 flex flex-col justify-between ${theme.card}`}>
                 <div className="relative z-10">
                   <div className="flex items-center justify-between gap-2">
@@ -971,7 +955,6 @@ function DashboardShell({ theme, themeId, onTheme, onLogout, welcomeMsg, byIp })
                     </div>
                     {selected !== 'all' && <button onClick={() => setSelected('all')} className="text-[12px] font-bold hover:underline" style={{ color: theme.acHex }}>전체 보기</button>}
                   </div>
-
                   {loading && view.todaySales === 0 ? (
                     <div className={`h-14 w-60 rounded-2xl mt-4 animate-pulse ${theme.sub}`} />
                   ) : (
@@ -980,7 +963,6 @@ function DashboardShell({ theme, themeId, onTheme, onLogout, welcomeMsg, byIp })
                       {view.isClosedToday && <span className={`text-[12px] font-extrabold px-3 py-1 rounded-full ${theme.sub} ${theme.muted}`}>일요일 정기휴무</span>}
                     </div>
                   )}
-
                   <div className="mt-4">
                     {growth ? (
                       <span className={`inline-flex items-center gap-1 text-[12.5px] font-extrabold px-3 py-1.5 rounded-xl border ${
@@ -1030,7 +1012,6 @@ function DashboardShell({ theme, themeId, onTheme, onLogout, welcomeMsg, byIp })
                 )}
               </section>
 
-              {/* 월 누적 실매출 + 월 예상 + 일 평균 */}
               <section className={`lg:col-span-5 rounded-[28px] p-6 sm:p-7 flex flex-col justify-between ${theme.card}`}>
                 <div>
                   <div className="flex items-center justify-between">
@@ -1040,7 +1021,6 @@ function DashboardShell({ theme, themeId, onTheme, onLogout, welcomeMsg, byIp })
                     <span className={`text-[11.5px] font-semibold px-2.5 py-0.5 rounded-full ${theme.sub} ${theme.muted}`}>1일 ~ {dayOfMonth}일</span>
                   </div>
                   <p className="text-[32px] sm:text-[38px] font-black tracking-tight tabular-nums mt-3 leading-none">{fmtWon(view.monthSales)}</p>
-
                   {showExp && (
                     <div className={`mt-4 px-4 py-3 rounded-2xl border flex items-center justify-between gap-2 tabular-nums ${theme.isDark ? 'bg-sky-500/[0.08] border-sky-400/20 text-sky-300' : 'bg-sky-50 border-sky-200 text-sky-700'}`}>
                       <span className="text-[12px] font-bold">{monthLabel} 누적 예상 실매출액</span>
@@ -1067,7 +1047,6 @@ function DashboardShell({ theme, themeId, onTheme, onLogout, welcomeMsg, byIp })
               </section>
             </div>
 
-            {/* 3매장 시그니처 카드 */}
             {selected === 'all' && (
               <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
                 {storeList.map((s) => {
@@ -1110,7 +1089,6 @@ function DashboardShell({ theme, themeId, onTheme, onLogout, welcomeMsg, byIp })
               </div>
             )}
 
-            {/* 통합 스택 바 차트 + 지점별 비중 도넛 */}
             {selected === 'all' && (
               <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 sm:gap-5">
                 <section className={`lg:col-span-8 rounded-[26px] p-5 sm:p-6 min-w-0 ${theme.card}`}>
@@ -1178,7 +1156,6 @@ function DashboardShell({ theme, themeId, onTheme, onLogout, welcomeMsg, byIp })
               </div>
             )}
 
-            {/* 매장별 일매출 카드 */}
             <div className="space-y-4">
               {selected === 'all'
                 ? storeList.map((s) => <DailySalesCard key={s.id} store={s} monthLabel={monthLabel} loading={loading} theme={theme} />)
@@ -1187,7 +1164,6 @@ function DashboardShell({ theme, themeId, onTheme, onLogout, welcomeMsg, byIp })
           </div>
         )}
 
-        {/* ================= TAB 2: 지점 비교 ================= */}
         {tab === 'compare' && (
           <div className="space-y-5 ds-up">
             <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
@@ -1304,7 +1280,6 @@ function DashboardShell({ theme, themeId, onTheme, onLogout, welcomeMsg, byIp })
           </div>
         )}
 
-        {/* ================= TAB 3: 일별 리포트 ================= */}
         {tab === 'daily' && (
           <section className={`rounded-[26px] p-5 sm:p-6 ds-up ${theme.card}`}>
             <div className="flex flex-wrap items-center justify-between gap-3 mb-5">
@@ -1405,7 +1380,6 @@ function DashboardShell({ theme, themeId, onTheme, onLogout, welcomeMsg, byIp })
         )}
       </main>
 
-      {/* 모바일 플로팅 독 */}
       <nav className="md:hidden fixed bottom-4 left-1/2 -translate-x-1/2 z-50 w-[calc(100%-32px)] max-w-[360px] pb-safe">
         <div className={`grid grid-cols-3 p-1.5 rounded-[22px] border backdrop-blur-2xl shadow-2xl ${theme.pop}`}>
           {navTabs.map(({ id, short, Icon }) => (
