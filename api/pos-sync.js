@@ -4,9 +4,42 @@ const COOKIE_NAME = "dearspoon_session";
 const WEEKDAYS = ["일", "월", "화", "수", "목", "금", "토"];
 
 const unionSessionCache = new Map();
-const unionPeriodCache = new Map(); // uid:YYYY-MM:dayNum -> { salesByDate: Map("YYYY-MM-DD" -> amt), expiresAt }
+const unionPeriodCache = new Map();
 const pncSessionCache = new Map();
-const pncDailyHistoryCache = new Map(); // uid:YYYY-MM:dayNum -> { pastMap: Map(day -> amt), expiresAt }
+const pncDailyHistoryCache = new Map();
+
+function normalizeIp(raw) {
+  let ip = String(raw || "").trim().replace(/^["']|["']$/g, "");
+  if (!ip) return "";
+  if (ip.startsWith("::ffff:")) ip = ip.slice(7);
+  if (/^\d{1,3}(\.\d{1,3}){3}:\d+$/.test(ip)) {
+    ip = ip.split(":")[0];
+  }
+  return ip.toLowerCase();
+}
+
+function isAllowedRequestIp(req) {
+  const allowedSet = new Set(
+    (process.env.ALLOWED_IPS || "")
+      .split(/[\s,;]+/)
+      .map(normalizeIp)
+      .filter(Boolean)
+  );
+  if (allowedSet.size === 0) return false;
+
+  const rawCandidates = [
+    typeof req.headers["x-vercel-forwarded-for"] === "string"
+      ? req.headers["x-vercel-forwarded-for"].split(",")[0]
+      : "",
+    typeof req.headers["x-real-ip"] === "string" ? req.headers["x-real-ip"] : "",
+    typeof req.headers["x-forwarded-for"] === "string"
+      ? req.headers["x-forwarded-for"].split(",")[0]
+      : "",
+    typeof req.socket?.remoteAddress === "string" ? req.socket.remoteAddress : "",
+  ];
+
+  return rawCandidates.map(normalizeIp).filter(Boolean).some((ip) => allowedSet.has(ip));
+}
 
 function verifySessionCookie(req) {
   const secret = process.env.SESSION_SECRET || process.env.ADMIN_PASSWORD || "dearspoon-fallback-secret";
@@ -22,7 +55,8 @@ function verifySessionCookie(req) {
   if (!payload || !sig) return false;
 
   const expected = crypto.createHmac("sha256", secret).update(payload).digest("hex");
-  return sig === expected;
+  if (sig.length !== expected.length) return false;
+  return crypto.timingSafeEqual(Buffer.from(sig), Buffer.from(expected));
 }
 
 function getKstDateParts(daysOffset = 0) {
@@ -145,7 +179,6 @@ function parseUnionOnedaySales(data) {
   return { sales, monthSales };
 }
 
-// 유니온포스 /v2/sales/period/day HTML 내 myData.push({ ... }) 파싱
 function parseUnionPeriodDayHtml(html) {
   const salesByDate = new Map();
   const blockRegex = /myData\.push\(\{([\s\S]*?)\}\);/g;
@@ -193,16 +226,20 @@ function parseDayFromDateStr(raw, targetYearMonth) {
 
 export default async function handler(req, res) {
   res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate, proxy-revalidate");
+  res.setHeader("Pragma", "no-cache");
 
   if (req.method === "OPTIONS") return res.status(200).end();
   if (req.method !== "GET") return res.status(405).json({ error: "Method not allowed" });
 
-  if (process.env.ADMIN_PASSWORD && !verifySessionCookie(req)) {
+  // ALLOWED_IPS이거나 ADMIN_PASSWORD 로그인 쿠키가 있는 경우에만 허용
+  const isAuthed = isAllowedRequestIp(req) || verifySessionCookie(req);
+  if ((process.env.ADMIN_PASSWORD || process.env.ALLOWED_IPS) && !isAuthed) {
     return res.status(401).json({ error: "인증이 필요합니다." });
   }
 
   const reqUrl = new URL(req.url || "/", "http://localhost");
   const includeDaily = req.query?.daily === "1" || reqUrl.searchParams.get("daily") === "1";
+  const forceRefresh = req.query?.refresh === "1" || reqUrl.searchParams.get("refresh") === "1";
 
   const BASE_URL = normalizeProxyUrl(
     process.env.UNION_PROXY_URL || "https://dearspoon-pos-proxy.pastel7074.workers.dev"
@@ -217,8 +254,6 @@ export default async function handler(req, res) {
 
   /* =========================================================
      1) 유니온포스 연동 (솔솥 역삼점: 무휴 / 솔솥 GFC점: 일요일 휴무)
-        - 3초 실시간 오늘/월 누적: /v2/onday
-        - 이번 달 전체 일별 매출 + 전주 동요일: /v2/sales/period/day (1회 조회 후 60분 캐시)
   ========================================================= */
   async function fetchUnionPosStore(storeName, userId, password, closedWeekdays = []) {
     const todayParts = getKstDateParts(0);
@@ -323,7 +358,6 @@ export default async function handler(req, res) {
 
     async function fetchPeriodDayMap(cookieMap) {
       const monthStartStr = `${todayParts.yearMonth}-01`;
-      // 월초(1~7일)에도 전주 동요일 비교가 가능하도록 시작일을 min(1일, 7일 전)으로 설정
       const queryStartStr =
         prevWeekParts.dateStr < monthStartStr ? prevWeekParts.dateStr : monthStartStr;
 
@@ -393,9 +427,8 @@ export default async function handler(req, res) {
 
       const todayParsed = parseUnionOnedaySales(todayRes.json);
 
-      // 일별 매출 전체 Map (1회 조회 후 60분 캐시)
       const periodCacheKey = `${uid}:${todayParts.yearMonth}:${todayParts.dayNum}`;
-      const cachedPeriod = unionPeriodCache.get(periodCacheKey);
+      const cachedPeriod = forceRefresh ? null : unionPeriodCache.get(periodCacheKey);
       let salesByDate =
         cachedPeriod && cachedPeriod.expiresAt > Date.now() ? cachedPeriod.salesByDate : null;
 
@@ -418,7 +451,6 @@ export default async function handler(req, res) {
         }
       }
 
-      // 1일 ~ 오늘 전체 일별 리스트 구성 (오늘은 /v2/onday 실시간 값으로 덮어쓰기)
       const dailySalesList = [];
       let pastSum = 0;
 
@@ -585,7 +617,7 @@ export default async function handler(req, res) {
 
     async function loadPastDaysMap(session, todayParts, liveTodaySales, liveUnpaidSales) {
       const cacheKey = `${uid}:${todayParts.yearMonth}:${todayParts.dayNum}`;
-      const cached = pncDailyHistoryCache.get(cacheKey);
+      const cached = forceRefresh ? null : pncDailyHistoryCache.get(cacheKey);
       if (cached && cached.expiresAt > Date.now()) {
         return cached.pastMap;
       }
@@ -771,9 +803,9 @@ export default async function handler(req, res) {
 
   try {
     const [yeoksamData, gfcData, goteatData] = await Promise.all([
-      fetchUnionPosStore("솔솥 역삼점", process.env.YEOKSAM_ID, process.env.YEOKSAM_PW, []), // 무휴
-      fetchUnionPosStore("솔솥 GFC점", process.env.GFC_ID, process.env.GFC_PW, [0]), // 일요일 휴무
-      fetchPncApiStore("갓잇 선릉점", process.env.GOTEAT_ID, process.env.GOTEAT_PW, []), // 무휴
+      fetchUnionPosStore("솔솥 역삼점", process.env.YEOKSAM_ID, process.env.YEOKSAM_PW, []),
+      fetchUnionPosStore("솔솥 GFC점", process.env.GFC_ID, process.env.GFC_PW, [0]),
+      fetchPncApiStore("갓잇 선릉점", process.env.GOTEAT_ID, process.env.GOTEAT_PW, []),
     ]);
 
     return res.status(200).json({
