@@ -23,10 +23,9 @@ function getKstDateParts(daysOffset = 0) {
   const now = new Date();
   const kst = new Date(now.getTime() + 9 * 60 * 60 * 1000 + daysOffset * 24 * 60 * 60 * 1000);
   const iso = kst.toISOString().split("T")[0];
-  const [year, month, day] = iso.split("-");
+  const [, , day] = iso.split("-");
   return {
     dateStr: iso,
-    yearMonth: `${year}-${month}`,
     dayNum: parseInt(day, 10),
   };
 }
@@ -85,14 +84,6 @@ function serializeCookies(cookieMap) {
     .join("; ");
 }
 
-function extractHiddenInput(html, name) {
-  const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-  const re1 = new RegExp(`<input[^>]*name=["']${escaped}["'][^>]*value=["']([^"']*)["']`, "i");
-  const re2 = new RegExp(`<input[^>]*value=["']([^"']*)["'][^>]*name=["']${escaped}["']`, "i");
-  const m = html.match(re1) || html.match(re2);
-  return m ? m[1] : "";
-}
-
 function parseUnionOnedaySales(data) {
   const oneday = data?.ONEDAY || {};
   const totalCount = Math.round(parseNumber(oneday.SellCnt ?? oneday.sell_cnt));
@@ -117,6 +108,14 @@ function parseUnionOnedaySales(data) {
   }
 
   return { sales, totalCount, monthSales, monthCount };
+}
+
+function unwrapJson(text) {
+  const raw = JSON.parse(text);
+  if (raw && typeof raw.d === "string") {
+    return JSON.parse(raw.d);
+  }
+  return raw?.d ?? raw;
 }
 
 export default async function handler(req, res) {
@@ -272,9 +271,9 @@ export default async function handler(req, res) {
   }
 
   /* =========================================================
-     2) PnC Office 연동 (갓잇 선릉점)
+     2) PnC Office 신규 API 연동 (갓잇 선릉점 - pncapi.kr)
   ========================================================= */
-  async function fetchPncOfficeStore(storeName, userId, password) {
+  async function fetchPncApiStore(storeName, userId, password) {
     const emptyResult = {
       connected: false,
       todaySales: 0,
@@ -290,183 +289,140 @@ export default async function handler(req, res) {
       return { ...emptyResult, debugReason: "Vercel 환경변수(GOTEAT_ID/PW) 미설정" };
     }
 
-    const cookieMap = new Map();
-    const uid = String(userId).trim();
-    const pwd = String(password).trim();
+    const pncHeaders = {
+      ...baseHeaders,
+      "Content-Type": "application/json",
+      Accept: "application/json, text/plain, */*",
+    };
 
     try {
-      // 1단계: Login.aspx에서 __VIEWSTATE 등 ASP.NET 토큰 + 초기 세션 쿠키 확보
-      const initRes = await fetch(`${BASE_URL}/pnc/Login.aspx`, {
-        method: "GET",
-        headers: {
-          ...baseHeaders,
-          "X-Target-Referer": "http://www.pncoffice.com/",
-        },
-      });
-      mergeCookies(cookieMap, extractSetCookies(initRes));
-      let loginPageHtml = await initRes.text();
-
-      // Infragistics WebTextEdit _p 필드 포맷 2가지 순차 시도
-      async function attemptLogin(htmlSource, pSuffixMode) {
-        const viewState = extractHiddenInput(htmlSource, "__VIEWSTATE");
-        const viewStateGen = extractHiddenInput(htmlSource, "__VIEWSTATEGENERATOR") || "C2EE9ABB";
-        const eventValidation = extractHiddenInput(htmlSource, "__EVENTVALIDATION");
-
-        if (!viewState) {
-          return { ok: false, reason: "로그인 토큰(__VIEWSTATE) 추출 실패", html: htmlSource };
-        }
-
-        const params = new URLSearchParams();
-        params.set("__EVENTTARGET", "");
-        params.set("__EVENTARGUMENT", "");
-        params.set("__VIEWSTATE", viewState);
-        params.set("__VIEWSTATEGENERATOR", viewStateGen);
-        if (eventValidation) params.set("__EVENTVALIDATION", eventValidation);
-
-        params.set("txtLoinID", uid);
-        params.set("txtLoinID_p", pSuffixMode === "withValue" ? `${uid}\u001e` : "\u001e");
-        params.set("txtPassword", pwd);
-        params.set("txtPassword_p", pSuffixMode === "withValue" ? `${pwd}\u001e` : "\u001e");
-        params.set("Region", "rdoKorea");
-        params.set("cscreen", "1920");
-        params.set("btnLoin.x", "25");
-        params.set("btnLoin.y", "15");
-
-        const postRes = await fetch(`${BASE_URL}/pnc/Login.aspx`, {
-          method: "POST",
-          headers: {
-            ...baseHeaders,
-            "Content-Type": "application/x-www-form-urlencoded",
-            "X-Target-Referer": "http://www.pncoffice.com/Login.aspx",
-            ...(cookieMap.size > 0 ? { Cookie: serializeCookies(cookieMap) } : {}),
-          },
-          body: params.toString(),
-          redirect: "manual",
-        });
-
-        mergeCookies(cookieMap, extractSetCookies(postRes));
-
-        const location =
-          postRes.headers.get("x-upstream-location") || postRes.headers.get("location") || "";
-        const bodyText = await postRes.text();
-
-        // 302 리다이렉트로 DefaultMain.aspx 이동 시 로그인 성공
-        if (
-          (postRes.status === 301 || postRes.status === 302) &&
-          location &&
-          !/login\.aspx/i.test(location)
-        ) {
-          return { ok: true, redirectLocation: location, html: "" };
-        }
-
-        // JS 리다이렉트 또는 바로 DefaultMain 렌더된 경우
-        if (
-          /DefaultMain\.aspx/i.test(bodyText) ||
-          /RealTimeGet\.aspx/i.test(bodyText)
-        ) {
-          return {
-            ok: true,
-            redirectLocation: "/DefaultMain.aspx",
-            html: /RealTimeGet\.aspx/i.test(bodyText) ? bodyText : "",
-          };
-        }
-
-        const alertMatch = bodyText.match(/alert\(\s*['"]([^'"]+)['"]\s*\)/i);
-        return {
-          ok: false,
-          reason: alertMatch ? `PnC 로그인 알림: ${alertMatch[1]}` : `PnC 로그인 실패 (HTTP ${postRes.status})`,
-          html: bodyText,
-        };
-      }
-
-      let loginResult = await attemptLogin(loginPageHtml, "withValue");
-      if (!loginResult.ok && loginResult.html && /__VIEWSTATE/i.test(loginResult.html)) {
-        loginResult = await attemptLogin(loginResult.html, "separatorOnly");
-      }
-
-      if (!loginResult.ok) {
-        return { ...emptyResult, debugReason: loginResult.reason };
-      }
-
-      // 2단계: DefaultMain.aspx 조회 (월 누적 차트 데이터 + 세션 활성화)
-      let mainHtml = loginResult.html;
-      if (!mainHtml) {
-        const mainRes = await fetch(`${BASE_URL}/pnc/DefaultMain.aspx`, {
-          method: "GET",
-          headers: {
-            ...baseHeaders,
-            "X-Target-Referer": "http://www.pncoffice.com/Login.aspx",
-            Cookie: serializeCookies(cookieMap),
-          },
-          redirect: "manual",
-        });
-        mergeCookies(cookieMap, extractSetCookies(mainRes));
-
-        const mainLoc =
-          mainRes.headers.get("x-upstream-location") || mainRes.headers.get("location") || "";
-        if ((mainRes.status === 301 || mainRes.status === 302) && /login\.aspx/i.test(mainLoc)) {
-          return { ...emptyResult, debugReason: "PnC 세션 유지 실패 (Login으로 되돌아감)" };
-        }
-
-        mainHtml = await mainRes.text();
-        if (/id=["']LogIn["']/i.test(mainHtml) && !/RealTimeGet\.aspx/i.test(mainHtml)) {
-          return { ...emptyResult, debugReason: "PnC 로그인 세션 확인 실패" };
-        }
-      }
-
-      // 3단계: RealTimeGet.aspx 호출 (오늘 실시간 매출 / 영수증수 / 객단가)
-      const rtRes = await fetch(`${BASE_URL}/pnc/RealTimeGet.aspx`, {
-        method: "GET",
-        headers: {
-          ...baseHeaders,
-          "X-Target-Referer": "http://www.pncoffice.com/DefaultMain.aspx",
-          "X-Requested-With": "XMLHttpRequest",
-          Cookie: serializeCookies(cookieMap),
-        },
-        redirect: "manual",
+      // 1단계: getLoginSession으로 Bearer 토큰 및 매장 식별값 자동 발급
+      const loginRes = await fetch(`${BASE_URL}/pncapi/SYSTEM/system.asmx/getLoginSession`, {
+        method: "POST",
+        headers: pncHeaders,
+        body: JSON.stringify({
+          USER_ID: String(userId).trim(),
+          PASSWORD: String(password).trim(),
+        }),
       });
 
-      const rtText = (await rtRes.text()).trim();
-      const parts = rtText.split("###");
+      const loginText = await loginRes.text();
+      let loginData = null;
+      try {
+        loginData = unwrapJson(loginText);
+      } catch (_) {
+        return { ...emptyResult, debugReason: `PnC 로그인 응답 오류 (HTTP ${loginRes.status})` };
+      }
 
-      if (parts.length < 4 || /<html/i.test(rtText)) {
+      const session = Array.isArray(loginData?.loginSession) ? loginData.loginSession[0] : null;
+      const token = session?.SessionToken;
+
+      if (String(loginData?.RESULT_CD) !== "00" || !token) {
         return {
           ...emptyResult,
-          debugReason: `실시간 매출 응답 오류 (HTTP ${rtRes.status})`,
+          debugReason: `PnC 로그인 실패: ${loginData?.RESULT_NM || "아이디/비밀번호 확인 필요"}`,
         };
       }
 
-      const todaySales = Math.round(parseNumber(parts[0]));
-      const totalCount = Math.round(parseNumber(parts[3]));
-      const rawAvg = Math.round(parseNumber(parts[4]));
-      const avgPrice = totalCount > 0 ? Math.round(todaySales / totalCount) : rawAvg;
+      const groupCd = String(session.lngStoreGroup || "");
+      const storeCd = String(session.lngPosition || "");
+      const subLease = String(session.lngSubLease ?? "2");
+      const sequence = String(session.lngSequence || session.strUserID || "");
+      const language = String(session.lngLanguage ?? "0");
 
-      // 4단계: DefaultMain.aspx 내 월 누계 차트(ED["03_0_..."]) 파싱
-      const { yearMonth, dayNum } = getKstDateParts(0);
-      const cumByDay = new Map();
-      const edRegex = /ED\["03_0_\d+"\]\s*=\s*"0&\d+&([^&]+)&(\d{4}-\d{2})&(\d+)&03"/g;
-      let match;
-      while ((match = edRegex.exec(mainHtml)) !== null) {
-        const cumSales = Math.round(parseNumber(match[1]));
-        const ym = match[2];
-        const d = parseInt(match[3], 10);
-        if (ym === yearMonth && Number.isFinite(d)) {
-          cumByDay.set(d, cumSales);
-        }
+      const authHeaders = {
+        ...pncHeaders,
+        Authorization: `Bearer ${token}`,
+      };
+
+      // 2단계: 오늘 실시간 매출(getYesterdayClose) + 월 누적(MainDashBoard3) 동시 조회
+      const [todayRes, monthRes] = await Promise.all([
+        fetch(`${BASE_URL}/pncapi/SYSTEM/sysCom.asmx/getYesterdayClose`, {
+          method: "POST",
+          headers: authHeaders,
+          body: JSON.stringify({
+            GROUP_CD: groupCd,
+            STORE_CD: storeCd,
+            SUBLEASE: subLease,
+            SEQUENCE: sequence,
+            LANGUAGE: language,
+          }),
+        }),
+        fetch(`${BASE_URL}/pncapi/SYSTEM/sysCom.asmx/MainDashBoard3`, {
+          method: "POST",
+          headers: authHeaders,
+          body: JSON.stringify({
+            GROUP_CD: groupCd,
+            STORE_CD: storeCd,
+          }),
+        }),
+      ]);
+
+      const todayText = await todayRes.text();
+      let todayJson = null;
+      try {
+        todayJson = unwrapJson(todayText);
+      } catch (_) {
+        return { ...emptyResult, debugReason: `PnC 매출 응답 오류 (HTTP ${todayRes.status})` };
       }
 
-      // 전일까지 누적 매출 + 오늘 실시간 매출 (이미 오늘 마감 반영된 경우 중복 합산 방지)
-      const cumYesterday = dayNum > 1 ? cumByDay.get(dayNum - 1) ?? 0 : 0;
-      const cumToday = cumByDay.get(dayNum) ?? cumYesterday;
-      const monthSales = cumToday > cumYesterday ? cumToday : cumYesterday + todaySales;
+      if (String(todayJson?.RESULT_CD) !== "00") {
+        return {
+          ...emptyResult,
+          debugReason: `PnC 매출 조회 거부: ${todayJson?.RESULT_NM || "응답 코드 오류"}`,
+        };
+      }
 
-      // 전주 동요일 매출 계산 (같은 달 내 7일 전 일매출 = 해당일 누계 - 전날 누계)
+      // 오늘 매출 / 영수증수 / 객단가 추출
+      const list2 = Array.isArray(todayJson.List2) ? todayJson.List2 : [];
+      const findMetric = (keyword) => {
+        const item = list2.find((row) => String(row?.strTitle || "").trim() === keyword);
+        return item ? parseNumber(item.currenMonth) : 0;
+      };
+
+      const todaySales = Math.round(findMetric("매출"));
+      const totalCount = Math.round(findMetric("영수증수"));
+      const rawAvg = Math.round(findMetric("영수증 AVG."));
+      const avgPrice = totalCount > 0 ? Math.round(todaySales / totalCount) : rawAvg;
+      const lastClosedDate = String(todayJson?.List?.[0]?.dtmDate || "").trim();
+
+      // 월 누적 매출 및 전주 동요일 매출 계산
+      let monthSales = todaySales;
       let prevWeekSales = 0;
-      if (dayNum > 7) {
-        const prevDay = dayNum - 7;
-        const cumPrev = cumByDay.get(prevDay) ?? 0;
-        const cumBeforePrev = prevDay > 1 ? cumByDay.get(prevDay - 1) ?? 0 : 0;
-        prevWeekSales = Math.max(0, cumPrev - cumBeforePrev);
+
+      try {
+        const monthText = await monthRes.text();
+        const monthJson = unwrapJson(monthText);
+        if (String(monthJson?.RESULT_CD) === "00" && Array.isArray(monthJson.List)) {
+          const cumByDay = new Map();
+          for (const row of monthJson.List) {
+            const d = parseInt(row?.dtmDay, 10);
+            if (Number.isFinite(d)) {
+              cumByDay.set(d, Math.round(parseNumber(row?.nowTotAmt)));
+            }
+          }
+
+          const { dateStr: todayStr, dayNum } = getKstDateParts(0);
+          const cumYesterday = dayNum > 1 ? cumByDay.get(dayNum - 1) ?? 0 : 0;
+          const cumToday = cumByDay.get(dayNum) ?? cumYesterday;
+
+          // 오늘 이미 마감 반영된 경우 중복 합산 방지, 미마감이면 어제 누계 + 오늘 실시간 매출 합산
+          if (lastClosedDate === todayStr || cumToday > cumYesterday) {
+            monthSales = cumToday;
+          } else {
+            monthSales = cumYesterday + todaySales;
+          }
+
+          // 같은 달 내 7일 전 매출 = (7일 전 누계 - 8일 전 누계)
+          if (dayNum > 7) {
+            const prevDay = dayNum - 7;
+            const cumPrev = cumByDay.get(prevDay) ?? 0;
+            const cumBeforePrev = prevDay > 1 ? cumByDay.get(prevDay - 1) ?? 0 : 0;
+            prevWeekSales = Math.max(0, cumPrev - cumBeforePrev);
+          }
+        }
+      } catch (_) {
+        // 월 차트 조회 실패 시에도 오늘 실시간 매출은 정상 표시
       }
 
       return {
@@ -475,7 +431,7 @@ export default async function handler(req, res) {
         totalCount,
         avgPrice,
         monthSales,
-        monthCount: totalCount, // PnC 메인은 월 누적 건수 미제공으로 당일 건수 표기
+        monthCount: 0, // PnC 메인 API는 월 누적 결제 건수를 별도로 내려주지 않음
         prevWeekSales,
         debugReason: "",
       };
@@ -488,7 +444,7 @@ export default async function handler(req, res) {
     const [yeoksamData, gfcData, goteatData] = await Promise.all([
       fetchUnionPosStore("솔솥 역삼점", process.env.YEOKSAM_ID, process.env.YEOKSAM_PW),
       fetchUnionPosStore("솔솥 GFC점", process.env.GFC_ID, process.env.GFC_PW),
-      fetchPncOfficeStore("갓잇 선릉점", process.env.GOTEAT_ID, process.env.GOTEAT_PW),
+      fetchPncApiStore("갓잇 선릉점", process.env.GOTEAT_ID, process.env.GOTEAT_PW),
     ]);
 
     return res.status(200).json({
